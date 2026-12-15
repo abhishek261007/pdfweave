@@ -1,0 +1,783 @@
+use crate::{Document, Error, Object, Result, content::Operation, font::FontCodec};
+use std::collections::{BTreeMap, HashMap};
+
+/// One nonempty text-showing instruction in the page's own content stream.
+/// Positions are in unrotated page coordinates, including text rise and the CTM.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextRun {
+    pub text: String,
+    /// Resource key without the leading slash, not the font's PostScript name.
+    pub font: Vec<u8>,
+    /// Size specified by `Tf`, before matrix transformations.
+    pub font_size: f64,
+    pub render_mode: u8,
+    /// Origin of the first glyph, after any leading `TJ` adjustments.
+    pub x: f64,
+    pub y: f64,
+    /// Baseline endpoint after the last glyph, excluding trailing adjustments.
+    pub end_x: f64,
+    pub end_y: f64,
+    /// Baseline advance in page units, not an ink bounding box.
+    pub width: f64,
+    /// Index in [`Document::operations`], distinct from the run index.
+    pub operation_index: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Matrix([f64; 6]);
+
+impl Matrix {
+    const IDENTITY: Self = Self([1., 0., 0., 1., 0., 0.]);
+
+    fn concat(self, rhs: Self) -> Self {
+        let [a, b, c, d, e, f] = self.0;
+        let [u, v, w, z, x, y] = rhs.0;
+        Self([
+            a * u + c * v,
+            b * u + d * v,
+            a * w + c * z,
+            b * w + d * z,
+            a * x + c * y + e,
+            b * x + d * y + f,
+        ])
+    }
+
+    fn point(self, x: f64, y: f64) -> (f64, f64) {
+        let [a, b, c, d, e, f] = self.0;
+        (a * x + c * y + e, b * x + d * y + f)
+    }
+
+    fn translate(&mut self, x: f64, y: f64) {
+        (self.0[4], self.0[5]) = self.point(x, y);
+    }
+
+    fn local_delta(self, dx: f64, dy: f64) -> Option<(f64, f64)> {
+        let [a, b, c, d, ..] = self.0;
+        let det = a * d - b * c;
+        let x = (d * dx - c * dy) / det;
+        let y = (a * dy - b * dx) / det;
+        (x.is_finite() && y.is_finite()).then_some((x, y))
+    }
+}
+
+// PDF character codes are one to four bytes. A truncated code can itself
+// decode as one missing glyph, so take the longest single-code prefix.
+fn codes<'a>(font: &'a FontCodec, mut bytes: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+    std::iter::from_fn(move || {
+        if bytes.is_empty() {
+            return None;
+        }
+        let len = (2..=bytes.len().min(4))
+            .rev()
+            .find(|&n| font.glyph_count(&bytes[..n]) == 1)
+            .unwrap_or(1);
+        let (code, rest) = bytes.split_at(len);
+        bytes = rest;
+        Some(code)
+    })
+}
+
+#[derive(Clone, Copy, Default)]
+struct Params {
+    size: f64,
+    scale: f64,
+    char_space: f64,
+    word_space: f64,
+    rise: f64,
+    leading: f64,
+    mode: u8,
+}
+
+impl Params {
+    fn advance(self, font: &FontCodec, bytes: &[u8]) -> f64 {
+        let width = font.width(bytes) * self.size;
+        if self.char_space == 0. && self.word_space == 0. {
+            return width * self.scale;
+        }
+        let count = font.glyph_count(bytes);
+        // Tw applies only to a single-byte character code 32.
+        let spaces = if self.word_space == 0. || !bytes.contains(&b' ') {
+            0
+        } else if count == bytes.len() {
+            bytes.iter().filter(|&&b| b == b' ').count()
+        } else {
+            codes(font, bytes).filter(|&code| code == b" ").count()
+        };
+        (width + count as f64 * self.char_space + spaces as f64 * self.word_space) * self.scale
+    }
+
+    fn unit(self) -> f64 {
+        self.size * self.scale / 1000.
+    }
+
+    // Positive TJ numbers move the pen backwards.
+    fn adjustment(self, dx: f64) -> Result<Option<Object>> {
+        if dx.abs() < 1e-10 {
+            return Ok(None);
+        }
+        let n = -dx / self.unit();
+        if !n.is_finite() {
+            return Err(Error::Unsupported(
+                "cannot shift text at zero scale or size".into(),
+            ));
+        }
+        Ok(Some(Object::Real(n)))
+    }
+}
+
+fn parts(op: &Operation) -> Result<&[Object]> {
+    match (op.operator.as_str(), op.operands.as_slice()) {
+        ("TJ", [Object::Array(items)]) => Ok(items),
+        ("Tj" | "'", [s @ Object::String(_)]) | ("\"", [_, _, s @ Object::String(_)]) => {
+            Ok(std::slice::from_ref(s))
+        }
+        _ => Err(Error::Invalid(format!("invalid {} operands", op.operator))),
+    }
+}
+
+struct Span {
+    run: TextRun,
+    start: usize, // UTF-8 byte offset in the extracted page text
+    params: Params,
+    matrix: Matrix,
+    pen: (f64, f64),
+}
+
+impl Span {
+    fn end(&self) -> usize {
+        self.start + self.run.text.len()
+    }
+
+    // Compare pen positions in text space, so rotated lines work just like
+    // horizontal ones. Kerning and rise within an instruction aren't separators.
+    fn separator(&self, next: Matrix, text: &str) -> &'static str {
+        let (x, y) = next.point(0., 0.);
+        let Some((dx, dy)) = self.matrix.local_delta(x - self.pen.0, y - self.pen.1) else {
+            return "";
+        };
+        let em = self.params.size.abs();
+        let forward = dx * self.params.scale.signum() * self.params.size.signum();
+        let step = em * self.params.scale.abs();
+        if dy.abs() > 0.4 * em || forward < -0.6 * step {
+            "\n"
+        } else if forward > 0.2 * step
+            && !self.run.text.ends_with(char::is_whitespace)
+            && !text.starts_with(char::is_whitespace)
+        {
+            " "
+        } else {
+            ""
+        }
+    }
+}
+
+struct PageText {
+    ops: Vec<Operation>,
+    fonts: HashMap<Vec<u8>, FontCodec>,
+    text: String,
+    spans: Vec<Span>,
+}
+
+impl PageText {
+    fn read(doc: &Document, page: usize) -> Result<Self> {
+        let ops = doc.operations(page)?;
+        let resources = doc.page_resources(page)?;
+        let mut fonts = HashMap::new();
+        let mut spans: Vec<Span> = Vec::new();
+        let mut text = String::new();
+        let mut ctm = Matrix::IDENTITY;
+        let mut name: &[u8] = b"";
+        let mut p = Params {
+            scale: 1.,
+            ..Params::default()
+        };
+        let mut stack = Vec::new();
+        // The text and text line matrices are NOT part of q/Q graphics state.
+        let mut tm = Matrix::IDENTITY;
+        let mut line = tm;
+        let mut newline = false;
+        for (index, op) in ops.iter().enumerate() {
+            let args = &op.operands;
+            let num = |i: usize| {
+                args.get(i)
+                    .and_then(Object::as_f64)
+                    .ok_or_else(|| Error::Invalid(format!("invalid {} operand", op.operator)))
+            };
+            let matrix = || -> Result<Matrix> {
+                Ok(Matrix([
+                    num(0)?,
+                    num(1)?,
+                    num(2)?,
+                    num(3)?,
+                    num(4)?,
+                    num(5)?,
+                ]))
+            };
+            match op.operator.as_str() {
+                "q" => {
+                    if stack.len() >= 4096 {
+                        return Err(Error::Limit("graphics state stack"));
+                    }
+                    stack.push((ctm, name, p));
+                }
+                "Q" => {
+                    if let Some(saved) = stack.pop() {
+                        (ctm, name, p) = saved;
+                    }
+                }
+                "cm" => ctm = ctm.concat(matrix()?),
+                "BT" => {
+                    tm = Matrix::IDENTITY;
+                    line = tm;
+                }
+                "Tf" => {
+                    name = args
+                        .first()
+                        .and_then(Object::as_name)
+                        .ok_or_else(|| Error::Invalid("missing font name in Tf".into()))?;
+                    p.size = num(1)?;
+                }
+                "Tz" => p.scale = num(0)? / 100.,
+                "Tc" => p.char_space = num(0)?,
+                "Tw" => p.word_space = num(0)?,
+                "TL" => p.leading = num(0)?,
+                "Ts" => p.rise = num(0)?,
+                "Tr" => p.mode = num(0)? as u8,
+                "Tm" => {
+                    tm = matrix()?;
+                    line = tm;
+                }
+                "Td" | "TD" => {
+                    let dy = num(1)?;
+                    if op.operator == "TD" {
+                        p.leading = -dy;
+                    }
+                    line.translate(num(0)?, dy);
+                    tm = line;
+                }
+                "T*" | "'" | "\"" => {
+                    if op.operator == "\"" {
+                        p.word_space = num(0)?;
+                        p.char_space = num(1)?;
+                    }
+                    line.translate(0., -p.leading);
+                    tm = line;
+                    newline = true;
+                }
+                _ => {}
+            }
+            if !matches!(op.operator.as_str(), "Tj" | "TJ" | "'" | "\"") {
+                continue;
+            }
+            if !fonts.contains_key(name) {
+                let font = if name.is_empty() {
+                    FontCodec::default()
+                } else {
+                    FontCodec::load(doc, &resources, name)?
+                };
+                fonts.insert(name.to_vec(), font);
+            }
+            let font = &fonts[name];
+            let matrix = ctm.concat(tm);
+            let mut decoded = String::new();
+            let mut first = None;
+            let mut last = 0.;
+            let mut advance = 0.;
+            for part in parts(op)? {
+                if let Some(bytes) = part.as_bytes() {
+                    if !bytes.is_empty() {
+                        first.get_or_insert(advance);
+                        let piece = font.decode(bytes);
+                        if text.len() + decoded.len() + piece.len() >= 64 << 20 {
+                            return Err(Error::Limit("decoded page text"));
+                        }
+                        decoded.push_str(&piece);
+                        advance += p.advance(font, bytes);
+                        last = advance;
+                    }
+                } else {
+                    let value = part
+                        .as_f64()
+                        .ok_or_else(|| Error::Invalid("invalid TJ item".into()))?;
+                    advance -= value * p.unit();
+                }
+            }
+            tm.translate(advance, 0.);
+            let pen = ctm.point(tm.0[4], tm.0[5]);
+            if decoded.is_empty() {
+                // An entirely deleted run may now be a pure pen adjustment.
+                if let Some(prev) = spans.last_mut()
+                    && prev.pen == matrix.point(0., 0.)
+                {
+                    prev.pen = pen;
+                }
+                continue;
+            }
+            if let Some(prev) = spans.last() {
+                text.push_str(if newline {
+                    "\n"
+                } else {
+                    prev.separator(matrix, &decoded)
+                });
+            }
+            newline = false;
+            let start = text.len();
+            text.push_str(&decoded);
+            let (x, y) = matrix.point(first.unwrap_or_default(), p.rise);
+            let (end_x, end_y) = matrix.point(last, p.rise);
+            let run = TextRun {
+                text: decoded,
+                font: name.to_vec(),
+                font_size: p.size,
+                render_mode: p.mode,
+                x,
+                y,
+                end_x,
+                end_y,
+                width: (end_x - x).hypot(end_y - y),
+                operation_index: index,
+            };
+            spans.push(Span {
+                run,
+                start,
+                params: p,
+                matrix,
+                pen,
+            });
+        }
+        Ok(Self {
+            ops,
+            fonts,
+            text,
+            spans,
+        })
+    }
+
+    fn span(&self, index: usize) -> Result<&Span> {
+        self.spans
+            .get(index)
+            .ok_or_else(|| Error::Invalid(format!("text run {index} out of range")))
+    }
+
+    fn replace(&mut self, index: usize, edits: &[Edit<'_>]) -> Result<()> {
+        let span = self.span(index)?;
+        let op_index = span.run.operation_index;
+        let font = &self.fonts[&span.run.font];
+        let items = rewrite(parts(&self.ops[op_index])?, span.params, font, edits)?;
+        set_show(&mut self.ops, op_index, items, None);
+        Ok(())
+    }
+}
+
+struct Edit<'a> {
+    start: usize,
+    end: usize,
+    replacement: &'a str,
+}
+
+// Find an interior cut in the *original* glyph codes. Encoding the untouched
+// Unicode prefix instead would lose aliases and unrepresentable characters.
+fn split_codes<'a>(
+    font: &FontCodec,
+    bytes: &'a [u8],
+    mut prefix: &str,
+) -> Result<(&'a [u8], &'a [u8])> {
+    let mut n = 0;
+    for code in codes(font, bytes) {
+        let Some(rest) = prefix.strip_prefix(&font.decode(code)) else {
+            break;
+        };
+        n += code.len();
+        if rest.is_empty() {
+            return Ok(bytes.split_at(n));
+        }
+        prefix = rest;
+    }
+    Err(Error::Unsupported(
+        "edit would split a glyph or ambiguous character code".into(),
+    ))
+}
+
+// Walk the original TJ array once. Absorb only the numbers strictly inside
+// each match, then compensate for its changed advance before the next glyph.
+fn rewrite(
+    parts: &[Object],
+    params: Params,
+    font: &FontCodec,
+    mut edits: &[Edit<'_>],
+) -> Result<Vec<Object>> {
+    let mut out = Vec::new();
+    let mut offset = 0;
+    let mut removed = 0.;
+    for part in parts {
+        if edits.is_empty() || part.as_bytes().is_some_and(<[u8]>::is_empty) {
+            out.push(part.clone());
+            continue;
+        }
+        let Some(mut bytes) = part.as_bytes() else {
+            if edits.first().is_some_and(|e| e.start < offset) {
+                removed -= part.as_f64().unwrap_or_default() * params.unit();
+            } else {
+                out.push(part.clone());
+            }
+            continue;
+        };
+        let text = font.decode(bytes);
+        let start = offset;
+        let end = start + text.len();
+        let direct = bytes == text.as_bytes() && font.glyph_count(bytes) == bytes.len();
+        while offset < end {
+            let Some(edit) = edits.first().filter(|e| e.start < end) else {
+                out.push(Object::string(bytes));
+                offset = end;
+                break;
+            };
+            let inside = offset >= edit.start;
+            let cut = if inside {
+                edit.end.min(end)
+            } else {
+                edit.start
+            };
+            let (piece, tail) = if cut == end {
+                (bytes, &[][..])
+            } else if direct {
+                bytes.split_at(cut - offset)
+            } else {
+                split_codes(font, bytes, &text[offset - start..cut - start])?
+            };
+            if inside {
+                removed += params.advance(font, piece);
+                if cut == edit.end {
+                    let new = font.encode(edit.replacement)?;
+                    let delta = removed - params.advance(font, &new);
+                    if !new.is_empty() {
+                        out.push(Object::String(new));
+                    }
+                    out.extend(params.adjustment(delta)?);
+                    removed = 0.;
+                    edits = &edits[1..];
+                }
+            } else {
+                out.push(Object::string(piece));
+            }
+            offset = cut;
+            bytes = tail;
+        }
+    }
+    Ok(out)
+}
+
+// Expand quotes into their state changes before substituting a TJ array.
+fn set_show(ops: &mut Vec<Operation>, index: usize, items: Vec<Object>, rise: Option<(f64, f64)>) {
+    let original = &ops[index];
+    let mut changed = Vec::new();
+    if original.operator == "\"" {
+        changed.push(Operation::new("Tw", vec![original.operands[0].clone()]));
+        changed.push(Operation::new("Tc", vec![original.operands[1].clone()]));
+    }
+    if matches!(original.operator.as_str(), "'" | "\"") {
+        changed.push(Operation::new("T*", vec![]));
+    }
+    if let Some((_, new)) = rise {
+        changed.push(Operation::new("Ts", vec![new.into()]));
+    }
+    changed.push(Operation::new("TJ", vec![Object::Array(items)]));
+    if let Some((old, _)) = rise {
+        changed.push(Operation::new("Ts", vec![old.into()]));
+    }
+    ops.splice(index..=index, changed);
+}
+
+impl Document {
+    /// Decode direct page text in content order. Line breaks and spaces between
+    /// positioned runs are inferred; `TJ` strings are joined without added text.
+    /// Does not descend into Form XObjects or annotation appearances.
+    pub fn extract_text(&self, page: usize) -> Result<String> {
+        Ok(PageText::read(self, page)?.text)
+    }
+
+    /// Return runs in content order, including invisible text. Advances assume
+    /// horizontal writing, with the font's available widths or fallback metrics.
+    pub fn text_runs(&self, page: usize) -> Result<Vec<TextRun>> {
+        Ok(PageText::read(self, page)?
+            .spans
+            .into_iter()
+            .map(|s| s.run)
+            .collect())
+    }
+
+    /// Replace all nonoverlapping, case-sensitive matches on one page.
+    /// Matches can span strings and adjacent runs on a line. The first run's
+    /// font must encode the replacement; subset fonts can lack needed glyphs.
+    /// Preserves subsequent pen positions using font metrics, without reflow:
+    /// longer replacements may overlap nearby content. A match that splits a
+    /// multi-character glyph fails without committing any of the page edits.
+    pub fn replace_text(&mut self, page: usize, find: &str, replacement: &str) -> Result<usize> {
+        self.replace_matches(page, find, replacement, None)
+    }
+
+    /// Replace just the zero-based occurrence in content order, returning false if absent.
+    pub fn replace_text_occurrence(
+        &mut self,
+        page: usize,
+        find: &str,
+        replacement: &str,
+        occurrence: usize,
+    ) -> Result<bool> {
+        Ok(self.replace_matches(page, find, replacement, Some(occurrence))? != 0)
+    }
+
+    fn replace_matches(
+        &mut self,
+        page: usize,
+        find: &str,
+        replacement: &str,
+        occurrence: Option<usize>,
+    ) -> Result<usize> {
+        if find.is_empty() || find.contains('\n') {
+            return Err(Error::Invalid(
+                "search text must be nonempty and single-line".into(),
+            ));
+        }
+        let mut layout = PageText::read(self, page)?;
+        let mut edits: BTreeMap<usize, Vec<Edit<'_>>> = BTreeMap::new();
+        let mut found = 0;
+        let mut count = 0;
+        for (start, _) in layout.text.match_indices(find) {
+            let end = start + find.len();
+            let first = layout.spans.partition_point(|s| s.end() <= start);
+            let past = layout.spans.partition_point(|s| s.start < end);
+            // An inferred space has no editable glyph of its own.
+            if first == past
+                || layout.spans[first].start > start
+                || layout.spans[past - 1].end() < end
+            {
+                continue;
+            }
+            found += 1;
+            if occurrence.is_some_and(|n| n != found - 1) {
+                continue;
+            }
+            for i in first..past {
+                let span = &layout.spans[i];
+                edits.entry(i).or_default().push(Edit {
+                    start: start.saturating_sub(span.start),
+                    end: end.min(span.end()) - span.start,
+                    replacement: if i == first { replacement } else { "" },
+                });
+            }
+            count += 1;
+            if occurrence.is_some() {
+                break;
+            }
+        }
+        if count != 0 && find != replacement {
+            // Work from the back: expanding a quote changes later instruction indices.
+            for (i, changes) in edits.into_iter().rev() {
+                layout.replace(i, &changes)?;
+            }
+            self.set_operations(page, &layout.ops)?;
+        }
+        Ok(count)
+    }
+
+    /// Replace a complete run by its zero-based index in [`Self::text_runs`].
+    /// Re-query indices after edits that remove runs.
+    pub fn replace_text_run(&mut self, page: usize, index: usize, replacement: &str) -> Result<()> {
+        let mut layout = PageText::read(self, page)?;
+        let text = &layout.span(index)?.run.text;
+        if text == replacement {
+            return Ok(());
+        }
+        let edit = Edit {
+            start: 0,
+            end: text.len(),
+            replacement,
+        };
+        layout.replace(index, &[edit])?;
+        self.set_operations(page, &layout.ops)
+    }
+
+    /// Move a single run by a page-coordinate delta. Paired TJ adjustments and
+    /// temporary text rise leave the pen and the text line matrix intact.
+    pub fn move_text_run(&mut self, page: usize, index: usize, dx: f64, dy: f64) -> Result<()> {
+        let mut layout = PageText::read(self, page)?;
+        let span = layout.span(index)?;
+        if dx == 0. && dy == 0. {
+            return Ok(());
+        }
+        let (x, y) = span
+            .matrix
+            .local_delta(dx, dy)
+            .ok_or_else(|| Error::Invalid("nonfinite movement or singular text matrix".into()))?;
+        let p = span.params;
+        let op_index = span.run.operation_index;
+        let mut items = Vec::new();
+        items.extend(p.adjustment(x)?);
+        items.extend_from_slice(parts(&layout.ops[op_index])?);
+        items.extend(p.adjustment(-x)?);
+        let rise = (y != 0.).then_some((p.rise, p.rise + y));
+        set_show(&mut layout.ops, op_index, items, rise);
+        self.set_operations(page, &layout.ops)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Dict, Stream};
+
+    fn page(content: &[u8]) -> Result<Document> {
+        let mut doc = Document::new();
+        doc.add_page(400., 600.)?;
+        let mut font = Dict::new();
+        font.insert("Type", Object::name("Font"));
+        font.insert("Subtype", Object::name("Type1"));
+        font.insert("BaseFont", Object::name("Helvetica"));
+        font.insert("Encoding", Object::name("WinAnsiEncoding"));
+        font.insert("FirstChar", 32);
+        font.insert("LastChar", 126);
+        font.insert("Widths", vec![Object::Int(500); 95]);
+        doc.set_resource(0, "Font", b"F", font.into())?;
+        doc.set_page_content(0, content)?;
+        Ok(doc)
+    }
+
+    fn near(a: f64, b: f64) {
+        assert!((a - b).abs() < 1e-7, "{a} != {b}");
+    }
+
+    #[test]
+    fn transformed_advances_quotes_and_graphics_state() -> Result<()> {
+        let doc = page(
+            br#"q 0 2 -3 0 50 100 cm
+            BT /F 10 Tf 1 Tc 2 Tw 80 Tz 13 TL 3 Ts 1 Tr 1 0 0 1 5 7 Tm
+            [100 (A ) -50 (B)] TJ (C) Tj (D) ' 4 2 (E ) " (F) Tj ET Q
+            BT /F 12 Tf 20 30 Td (G) Tj ET"#,
+        )?;
+        assert_eq!(doc.extract_text(0)?, "A BC\nD\nE F\nG");
+        let runs = doc.text_runs(0)?;
+        assert_eq!(runs[0].font, b"F");
+        assert_eq!(runs[0].render_mode, 1);
+        near(runs[0].x, 20.);
+        near(runs[0].y, 108.4);
+        near(runs[0].width, 32.8);
+        near(runs[1].y, 141.2);
+        near(runs[2].x, 59.);
+        near(runs[2].y, 110.);
+        near(runs[3].x, 98.);
+        near(runs[4].y, 138.8);
+        assert_eq!(runs[5].render_mode, 0);
+        near(runs[5].x, 20.);
+        near(runs[5].y, 30.);
+        near(runs[5].width, 6.);
+        Ok(())
+    }
+
+    #[test]
+    fn replaces_inside_kerned_array_without_shifting_suffix() -> Result<()> {
+        let mut doc = page(
+            b"BT /F 10 Tf 65 Tz 1 Tc 2 Tw
+            [(Pre) 20 (he) -50 (llo!) -30 (Z)] TJ (Tail) Tj ET",
+        )?;
+        let before = doc.text_runs(0)?;
+        assert_eq!(doc.replace_text(0, "hello", "a b")?, 1);
+        assert_eq!(doc.extract_text(0)?, "Prea b!ZTail");
+        let after = doc.text_runs(0)?;
+        near(after[1].x, before[1].x);
+        let ops = doc.operations(0)?;
+        let items = parts(&ops[after[0].operation_index])?;
+        assert_eq!(&items[..2], &[Object::string("Pre"), Object::Int(20)]);
+        assert_eq!(
+            &items[items.len() - 3..],
+            &[Object::string("!"), Object::Int(-30), Object::string("Z"),]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn targets_occurrences_across_instructions_but_not_lines() -> Result<()> {
+        let mut doc = page(
+            b"BT /F 10 Tf 12 TL (he) Tj [(l) -70 (lo)] TJ (!) Tj
+            ( hello hello) Tj (he) ' (llo) ' ET",
+        )?;
+        let exclamation_x = doc.text_runs(0)?[2].x;
+        assert!(doc.replace_text_occurrence(0, "hello", "X", 0)?);
+        assert_eq!(doc.extract_text(0)?, "X! hello hello\nhe\nllo");
+        near(doc.text_runs(0)?[1].x, exclamation_x);
+        assert!(doc.replace_text_occurrence(0, "hello", "end", 1)?);
+        assert!(!doc.replace_text_occurrence(0, "hello", "absent", 1)?);
+        assert_eq!(doc.replace_text(0, "hello", "end")?, 1);
+        assert_eq!(doc.replace_text(0, "end", "Z")?, 2);
+        assert_eq!(doc.extract_text(0)?, "X! Z Z\nhe\nllo");
+        Ok(())
+    }
+
+    #[test]
+    fn moving_and_replacing_a_quote_preserves_both_matrices() -> Result<()> {
+        let mut doc = page(
+            br#"q 2 0 0 3 40 50 cm BT /F 10 Tf 80 Tz 3 Ts
+            0 1 -1 0 10 20 Tm 5 -12 TD (before) Tj 4 2 (A B) " (after) Tj
+            T* (next) Tj ET Q"#,
+        )?;
+        let old = doc.text_runs(0)?;
+        doc.move_text_run(0, 1, 7., -9.)?;
+        doc.replace_text_run(0, 1, "C")?;
+        let runs = doc.text_runs(0)?;
+        assert_eq!(runs[1].text, "C");
+        near(runs[1].x, old[1].x + 7.);
+        near(runs[1].y, old[1].y - 9.);
+        for i in [0, 2, 3] {
+            near(runs[i].x, old[i].x);
+            near(runs[i].y, old[i].y);
+            near(runs[i].width, old[i].width);
+        }
+        Ok(())
+    }
+
+    fn add_cmap(doc: &mut Document, cmap: &[u8], encoding: &str) -> Result<()> {
+        let mut font = Dict::new();
+        font.insert("Subtype", Object::name("Type0"));
+        font.insert("Encoding", Object::name(encoding));
+        font.insert(
+            "ToUnicode",
+            doc.add_object(Stream::new(Dict::new(), cmap.to_vec())),
+        );
+        doc.set_resource(0, "Font", b"T", font.into())
+    }
+
+    #[test]
+    fn mixed_width_codes_count_only_standalone_spaces() -> Result<()> {
+        let mut doc = page(b"BT /T 10 Tf 3 Tw 1 Tc <4181202042> Tj (B) Tj ET")?;
+        let cmap = b"2 begincodespacerange <00> <7F> <8100> <81FF> endcodespacerange
+            4 beginbfchar <20> <0020> <41> <0041> <42> <0042> <8120> <00E9> endbfchar";
+        add_cmap(&mut doc, cmap, "Custom-H")?;
+        assert_eq!(doc.extract_text(0)?, "Aé BB");
+        near(doc.text_runs(0)?[1].x, 47.);
+        assert_eq!(doc.replace_text(0, "é ", "A")?, 1);
+        assert_eq!(doc.extract_text(0)?, "AABB");
+        near(doc.text_runs(0)?[1].x, 47.);
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_cmap_aliases_and_refuses_partial_ligatures_atomically() -> Result<()> {
+        let mut doc = page(b"BT /T 10 Tf <0003000400020003> Tj /F 10 Tf (fi) Tj ET")?;
+        let cmap = b"1 begincodespacerange <0000> <FFFF> endcodespacerange
+            4 beginbfchar <0001> <0041> <0002> <0042> <0003> <0041>
+            <0004> <00660069> endbfchar";
+        add_cmap(&mut doc, cmap, "Identity-H")?;
+        assert_eq!(doc.extract_text(0)?, "AfiBAfi");
+        let original = doc.page_content(0)?;
+        assert!(doc.replace_text(0, "f", "B").is_err());
+        assert!(doc.replace_text(0, "fi", "X").is_err());
+        assert_eq!(doc.page_content(0)?, original);
+        assert_eq!(doc.replace_text(0, "fi", "B")?, 2);
+        assert_eq!(doc.extract_text(0)?, "ABBAB");
+        let ops = doc.operations(0)?;
+        let items = parts(&ops[2])?;
+        assert_eq!(items[0], Object::string([0, 3]));
+        assert_eq!(items.last(), Some(&Object::string([0, 2, 0, 3])));
+        Ok(())
+    }
+}

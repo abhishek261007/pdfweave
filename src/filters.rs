@@ -1,9 +1,69 @@
-use crate::{Dict, Error, Object, Result, Stream};
+use crate::{Dict, Document, Error, Object, Result, Stream};
 use flate2::{Compression, Decompress, FlushDecompress, Status, read::ZlibEncoder};
 use std::{borrow::Cow, io::Read};
 
 const DEFAULT_LIMIT: usize = 256 * 1024 * 1024;
 const MAX_FILTERS: usize = 32;
+
+impl Document {
+    /// Decode a stream in its owning document, resolving indirect filter names,
+    /// arrays, and predictor parameters before applying the output limit.
+    pub fn decode_stream(&self, stream: &Stream, max: usize) -> Result<Vec<u8>> {
+        let Some(filter) = stream.dict.get("Filter") else {
+            return stream.decoded_with_limit(max);
+        };
+        if filter.as_name().is_some() && !stream.dict.contains_key("DecodeParms") {
+            return stream.decoded_with_limit(max);
+        }
+        let mut dict = Dict::new();
+        for key in ["Filter", "DecodeParms"] {
+            let Some(value) = stream.dict.get(key) else {
+                continue;
+            };
+            let items = entries(self.resolve(value)?);
+            if items.len() > MAX_FILTERS {
+                return Err(Error::Limit("stream filter chain"));
+            }
+            let mut resolved = Vec::new();
+            for item in items {
+                let item = self.resolve(item)?;
+                let value = match (key, item) {
+                    ("Filter", Object::Name(name)) if name.len() <= 255 => item.clone(),
+                    ("DecodeParms", Object::Dict(params)) => {
+                        let mut d = Dict::new();
+                        for k in [
+                            "Predictor",
+                            "BitsPerComponent",
+                            "Columns",
+                            "Colors",
+                            "EarlyChange",
+                        ] {
+                            if let Some(val) = params.get(k) {
+                                match self.resolve(val)? {
+                                    Object::Int(n) => {
+                                        d.insert(k, *n);
+                                    }
+                                    Object::Null => (),
+                                    _ => {
+                                        return Err(Error::Invalid(format!(
+                                            "invalid /{k} in /DecodeParms"
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+                        Object::Dict(d)
+                    }
+                    (_, Object::Null) => Object::Null,
+                    _ => return Err(Error::Invalid(format!("invalid /{key}"))),
+                };
+                resolved.push(value);
+            }
+            dict.insert(key, resolved);
+        }
+        Stream::new(dict, stream.data.clone()).decoded_with_limit(max)
+    }
+}
 
 impl Stream {
     /// Decode the stream with a 256 MiB limit per filter.

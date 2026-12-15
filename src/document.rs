@@ -115,8 +115,13 @@ impl Document {
 
     /// Mutating arbitrary objects may change the page tree. Invalidate its index.
     pub fn get_mut(&mut self, id: ObjId) -> Result<&mut Object> {
-        let obj = self.objects.get_mut(&id).ok_or(Error::Missing(id))?;
         self.pages.take();
+        self.edit_object(id)
+    }
+
+    /// Used only for writes known not to alter page tree membership or order.
+    pub(crate) fn edit_object(&mut self, id: ObjId) -> Result<&mut Object> {
+        let obj = self.objects.get_mut(&id).ok_or(Error::Missing(id))?;
         self.dirty.insert(id);
         Ok(Arc::make_mut(obj))
     }

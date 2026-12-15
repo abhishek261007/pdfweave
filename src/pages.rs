@@ -95,6 +95,13 @@ impl Document {
             .ok_or_else(|| invalid("expected page dictionary"))
     }
 
+    fn edit_leaf(&mut self, index: usize) -> Result<&mut Dict> {
+        let id = self.page_id(index)?;
+        self.edit_object(id)?
+            .as_dict_mut()
+            .ok_or_else(|| invalid("expected page dictionary"))
+    }
+
     fn inherited(&self, id: ObjId, key: &str) -> Result<Option<&Object>> {
         let mut at = id;
         for _ in 0..=128 {
@@ -164,13 +171,13 @@ impl Document {
 
     pub fn set_crop_box(&mut self, page: usize, rect: Rect) -> Result<()> {
         let bounds = rectangle(rect)?;
-        self.page_dict_mut(page)?.insert("CropBox", bounds);
+        self.edit_leaf(page)?.insert("CropBox", bounds);
         Ok(())
     }
 
     pub fn set_media_box(&mut self, page: usize, rect: Rect) -> Result<()> {
         let bounds = rectangle(rect)?;
-        self.page_dict_mut(page)?.insert("MediaBox", bounds);
+        self.edit_leaf(page)?.insert("MediaBox", bounds);
         Ok(())
     }
 
@@ -193,7 +200,7 @@ impl Document {
             ));
         }
         let angle = (self.rotation(page)? + degrees.rem_euclid(360)) % 360;
-        self.page_dict_mut(page)?.insert("Rotate", angle);
+        self.edit_leaf(page)?.insert("Rotate", angle);
         Ok(())
     }
 
@@ -231,21 +238,31 @@ impl Document {
             .get(root)?
             .as_dict()
             .ok_or_else(|| invalid("missing /Pages node"))?;
-        let mut kids = self
-            .resolve(node.get("Kids").ok_or_else(|| invalid("missing /Kids"))?)?
-            .as_array()
-            .ok_or_else(|| invalid("invalid /Kids"))?
-            .to_vec();
-        kids.extend(ids.iter().copied().map(Object::Ref));
-        let mut pages = self.pages.take().unwrap_or_default();
+        let inherited_kids = match node.get("Kids") {
+            Some(Object::Array(_)) => None,
+            Some(value) => Some(
+                self.resolve(value)?
+                    .as_array()
+                    .ok_or_else(|| invalid("invalid /Kids"))?
+                    .to_vec(),
+            ),
+            None => return Err(invalid("missing /Kids")),
+        };
         let node = self
-            .get_mut(root)?
+            .edit_object(root)?
             .as_dict_mut()
             .ok_or_else(|| invalid("missing /Pages node"))?;
-        node.insert("Kids", kids);
+        if let Some(kids) = inherited_kids {
+            node.insert("Kids", kids);
+        }
+        let Some(Object::Array(kids)) = node.get_mut("Kids") else {
+            return Err(invalid("invalid /Kids"));
+        };
+        kids.extend(ids.iter().copied().map(Object::Ref));
         node.insert("Count", count as i64);
-        pages.extend_from_slice(ids);
-        let _ = self.pages.set(pages);
+        if let Some(pages) = self.pages.get_mut() {
+            pages.extend_from_slice(ids);
+        }
         Ok(())
     }
 
@@ -332,7 +349,7 @@ impl Document {
         let mut group = self.resource_group(&resources, category)?;
         group.insert(name, value);
         resources.insert(category, group);
-        self.page_dict_mut(index)?.insert("Resources", resources);
+        self.edit_leaf(index)?.insert("Resources", resources);
         Ok(())
     }
 
@@ -350,7 +367,7 @@ impl Document {
             if !group.contains_key(&key) {
                 group.insert(&key, value);
                 resources.insert(category, group);
-                self.page_dict_mut(index)?.insert("Resources", resources);
+                self.edit_leaf(index)?.insert("Resources", resources);
                 return Ok(key);
             }
         }
@@ -386,7 +403,7 @@ impl Document {
             let remaining = CONTENT_LIMIT
                 .checked_sub(bytes.len())
                 .ok_or(Error::Limit("page content"))?;
-            let decoded = stream.decoded_with_limit(remaining)?;
+            let decoded = self.decode_stream(stream, remaining)?;
             bytes.extend_from_slice(&decoded);
         }
         Ok(bytes)
@@ -401,7 +418,7 @@ impl Document {
             Stream::compressed(Dict::new(), raw)?
         };
         let id = self.add_object(stream);
-        self.page_dict_mut(page)?.insert("Contents", id);
+        self.edit_leaf(page)?.insert("Contents", id);
         Ok(())
     }
 
@@ -427,7 +444,7 @@ impl Document {
         parts.push(Object::Ref(
             self.add_object(Stream::new(Dict::new(), bytes)),
         ));
-        self.page_dict_mut(page)?.insert("Contents", parts);
+        self.edit_leaf(page)?.insert("Contents", parts);
         Ok(())
     }
 }

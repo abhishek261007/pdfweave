@@ -3,7 +3,9 @@
 use pdfweave::{Document, Error, Result};
 
 fn main() -> Result<()> {
-    let file = std::env::args_os().nth(1).ok_or_else(|| Error::Invalid("expected a PDF".into()))?;
+    let file = std::env::args_os()
+        .nth(1)
+        .ok_or_else(|| Error::Invalid("expected a PDF".into()))?;
     let original = Document::load(file)?;
     let pages = original.page_count()?;
     let bytes = original.to_bytes()?;
@@ -20,11 +22,17 @@ fn main() -> Result<()> {
             assert!(raw == saved.page_content(page)?, "changed page contents");
             let parsed = pdfweave::parse_content(&raw)?;
             let encoded = pdfweave::encode_content(&parsed)?;
-            assert!(parsed == pdfweave::parse_content(&encoded)?, "changed instructions");
+            assert!(
+                parsed == pdfweave::parse_content(&encoded)?,
+                "changed instructions"
+            );
             Ok(parsed.len())
         };
         ops += check().map_err(|e| Error::Invalid(format!("page {}: {e}", page + 1)))?;
     }
-    println!("Verified {pages} pages, {ops} instructions, {} bytes after rewrite.", bytes.len());
+    println!(
+        "Verified {pages} pages, {ops} instructions, {} bytes after rewrite.",
+        bytes.len()
+    );
     Ok(())
 }

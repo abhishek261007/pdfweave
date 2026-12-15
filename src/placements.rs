@@ -1,5 +1,5 @@
 use crate::graphics::Rect;
-use crate::{Dict, Document, Error, Object, Operation, Result};
+use crate::{Dict, Document, Error, Object, Operation, Result, Stream};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlacementKind {
@@ -196,6 +196,54 @@ impl Document {
         self.edit_placement(page, occurrence, |_| Ok(None))
     }
 
+    /// Present a Form XObject's stream and font resources to the same text
+    /// engine used for pages. The view shares the rest of the document.
+    fn form_view(&self, page: usize, placement: &Placement) -> Result<(Self, Dict)> {
+        if placement.kind != PlacementKind::Form {
+            return Err(Error::Invalid("placement is not a Form XObject".into()));
+        }
+        let resources = self.page_resources(page)?;
+        let group = resources.get("XObject").ok_or_else(|| Error::Invalid("missing XObjects".into()))?;
+        let value = self.resolve(group)?.as_dict().and_then(|d| d.get(&placement.name))
+            .ok_or_else(|| Error::Invalid("missing Form XObject".into()))?;
+        let stream = self.resolve(value)?.as_stream().ok_or_else(|| Error::Invalid("expected form stream".into()))?;
+        let mut view = self.clone();
+        let leaf = view.page_dict_mut(page)?;
+        leaf.insert("Contents", value.clone());
+        if let Some(local) = stream.dict.get("Resources") {
+            leaf.insert("Resources", local.clone());
+        }
+        Ok((view, stream.dict.clone()))
+    }
+
+    /// Read text inside one directly drawn Form XObject.
+    pub fn extract_form_text(&self, page: usize, occurrence: usize) -> Result<String> {
+        let placements = self.placements(page)?;
+        let item = placements.get(occurrence).ok_or_else(|| Error::Invalid("placement index out of range".into()))?;
+        let (view, _) = self.form_view(page, item)?;
+        view.extract_text(page)
+    }
+
+    /// Replace text only in this instance of a reusable Form XObject. Other
+    /// `Do` operators keep the original resource, even on the same page.
+    pub fn replace_form_text(&mut self, page: usize, occurrence: usize, find: &str, replacement: &str) -> Result<usize> {
+        let mut ops = self.operations(page)?;
+        let placements = self.placements_in(page, &ops)?;
+        let item = placements.get(occurrence).ok_or_else(|| Error::Invalid("placement index out of range".into()))?;
+        let (mut view, dict) = self.form_view(page, item)?;
+        let count = view.replace_text(page, find, replacement)?;
+        if count != 0 {
+            let stream = Stream::compressed(dict, &view.page_content(page)?)?;
+            self.transaction(|doc| {
+                let id = doc.add_object(stream);
+                let name = doc.add_resource(page, "XObject", "PWForm", id.into())?;
+                ops[item.operation_index].operands = vec![Object::Name(name)];
+                doc.set_operations(page, &ops)
+            })?;
+        }
+        Ok(count)
+    }
+
     fn edit_placement(
         &mut self,
         page: usize,
@@ -247,7 +295,27 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Stream;
+
+    #[test]
+    fn shared_form_text_changes_only_at_one_occurrence() -> Result<()> {
+        let mut doc = Document::new();
+        doc.add_page(300., 300.)?;
+        doc.draw_text(0, "First", 10., 20., 12.)?;
+        let mut d = Dict::new();
+        d.insert("Type", Object::name("XObject"));
+        d.insert("Subtype", Object::name("Form"));
+        d.insert("BBox", [0, 0, 100, 50].map(Object::Int).to_vec());
+        d.insert("Resources", doc.page_resources(0)?);
+        let id = doc.add_object(Stream::compressed(d, &doc.page_content(0)?)?);
+        doc.page_dict_mut(0)?.remove("Resources");
+        doc.set_resource(0, "XObject", b"F", id.into())?;
+        doc.set_page_content(0, b"/F Do 1 0 0 1 0 100 cm /F Do")?;
+        assert_eq!(doc.replace_form_text(0, 1, "First", "Other")?, 1);
+        let saved = Document::from_bytes(&doc.to_bytes()?)?;
+        assert_eq!(saved.extract_form_text(0, 0)?.trim(), "First");
+        assert_eq!(saved.extract_form_text(0, 1)?.trim(), "Other");
+        Ok(())
+    }
 
     fn assert_bounds(p: &Placement, expected: [f64; 4]) {
         let b = &p.bounds;
