@@ -65,7 +65,10 @@ pub struct Stream {
 
 impl Stream {
     pub fn new(dict: Dict, data: impl Into<Arc<[u8]>>) -> Self {
-        Self { dict, data: data.into() }
+        Self {
+            dict,
+            data: data.into(),
+        }
     }
 }
 
@@ -103,7 +106,10 @@ impl Object {
 
     /// Construct a metadata/annotation string, as opposed to a font-encoded glyph string.
     pub fn text(text: &str) -> Self {
-        if text.bytes().all(|b| (32..=126).contains(&b) || matches!(b, 9 | 10 | 13)) {
+        if text
+            .bytes()
+            .all(|b| (32..=126).contains(&b) || matches!(b, 9 | 10 | 13))
+        {
             return Self::string(text);
         }
         let mut bytes = vec![0xfe, 0xff];
@@ -116,9 +122,17 @@ impl Object {
         if bytes.starts_with(&[0xfe, 0xff]) || bytes.starts_with(&[0xff, 0xfe]) {
             let big = bytes[0] == 0xfe;
             let units = bytes[2..].chunks_exact(2).map(|c| {
-                if big { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) }
+                if big {
+                    u16::from_be_bytes([c[0], c[1]])
+                } else {
+                    u16::from_le_bytes([c[0], c[1]])
+                }
             });
-            return Some(char::decode_utf16(units).map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER)).collect());
+            return Some(
+                char::decode_utf16(units)
+                    .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+                    .collect(),
+            );
         }
         if let Some(utf8) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
             return Some(String::from_utf8_lossy(utf8).into_owned());
@@ -127,7 +141,10 @@ impl Object {
     }
 
     pub fn as_i64(&self) -> Option<i64> {
-        match self { Self::Int(n) => Some(*n), _ => None }
+        match self {
+            Self::Int(n) => Some(*n),
+            _ => None,
+        }
     }
 
     pub fn as_f64(&self) -> Option<f64> {
@@ -139,7 +156,10 @@ impl Object {
     }
 
     pub fn as_name(&self) -> Option<&[u8]> {
-        match self { Self::Name(n) => Some(n), _ => None }
+        match self {
+            Self::Name(n) => Some(n),
+            _ => None,
+        }
     }
 
     pub fn is_name(&self, name: impl AsRef<[u8]>) -> bool {
@@ -147,15 +167,24 @@ impl Object {
     }
 
     pub fn as_bytes(&self) -> Option<&[u8]> {
-        match self { Self::String(s) => Some(s), _ => None }
+        match self {
+            Self::String(s) => Some(s),
+            _ => None,
+        }
     }
 
     pub fn as_ref_id(&self) -> Option<ObjId> {
-        match self { Self::Ref(id) => Some(*id), _ => None }
+        match self {
+            Self::Ref(id) => Some(*id),
+            _ => None,
+        }
     }
 
     pub fn as_array(&self) -> Option<&[Object]> {
-        match self { Self::Array(a) => Some(a), _ => None }
+        match self {
+            Self::Array(a) => Some(a),
+            _ => None,
+        }
     }
 
     pub fn as_dict(&self) -> Option<&Dict> {
@@ -175,15 +204,18 @@ impl Object {
     }
 
     pub fn as_stream(&self) -> Option<&Stream> {
-        match self { Self::Stream(s) => Some(s), _ => None }
+        match self {
+            Self::Stream(s) => Some(s),
+            _ => None,
+        }
     }
 }
 
 fn pdf_doc_char(b: u8) -> char {
     const MARKS: [char; 8] = ['˘', 'ˇ', 'ˆ', '˙', '˝', '˛', '˚', '˜'];
     const SPECIAL: [char; 32] = [
-        '•', '†', '‡', '…', '—', '–', 'ƒ', '⁄', '‹', '›', '−', '‰', '„', '“', '”', '‘',
-        '’', '‚', '™', 'ﬁ', 'ﬂ', 'Ł', 'Œ', 'Š', 'Ÿ', 'Ž', 'ı', 'ł', 'œ', 'š', 'ž', '�',
+        '•', '†', '‡', '…', '—', '–', 'ƒ', '⁄', '‹', '›', '−', '‰', '„', '“', '”', '‘', '’', '‚',
+        '™', 'ﬁ', 'ﬂ', 'Ł', 'Œ', 'Š', 'Ÿ', 'Ž', 'ı', 'ł', 'œ', 'š', 'ž', '�',
     ];
     match b {
         24..=31 => MARKS[(b - 24) as usize],

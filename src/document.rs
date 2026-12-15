@@ -66,7 +66,12 @@ impl Document {
     }
 
     pub fn from_shared(bytes: Arc<[u8]>) -> Result<Self> {
-        let reader::Parsed { version, objects, trailer, startxref } = reader::read(&bytes)?;
+        let reader::Parsed {
+            version,
+            objects,
+            trailer,
+            startxref,
+        } = reader::read(&bytes)?;
         let highest = objects.keys().next_back().map_or(0, |id| id.0);
         let declared = trailer.get("Size").and_then(Object::as_i64).unwrap_or(0);
         let next = (i64::from(highest) + 1).max(declared);
@@ -75,7 +80,10 @@ impl Document {
         }
         let doc = Self {
             version,
-            objects: objects.into_iter().map(|(id, obj)| (id, Arc::new(obj))).collect(),
+            objects: objects
+                .into_iter()
+                .map(|(id, obj)| (id, Arc::new(obj)))
+                .collect(),
             trailer,
             next: next as u32,
             dirty: BTreeSet::new(),
@@ -99,7 +107,10 @@ impl Document {
     }
 
     pub fn get(&self, id: ObjId) -> Result<&Object> {
-        self.objects.get(&id).map(Arc::as_ref).ok_or(Error::Missing(id))
+        self.objects
+            .get(&id)
+            .map(Arc::as_ref)
+            .ok_or(Error::Missing(id))
     }
 
     /// Mutating arbitrary objects may change the page tree. Invalidate its index.
@@ -130,16 +141,22 @@ impl Document {
     }
 
     fn root(&self) -> Result<ObjId> {
-        self.trailer.get("Root").and_then(Object::as_ref_id)
+        self.trailer
+            .get("Root")
+            .and_then(Object::as_ref_id)
             .ok_or_else(|| Error::Invalid("missing /Root reference".into()))
     }
 
     pub fn catalog(&self) -> Result<&Dict> {
-        self.get(self.root()?)?.as_dict().ok_or_else(|| Error::Invalid("invalid catalog".into()))
+        self.get(self.root()?)?
+            .as_dict()
+            .ok_or_else(|| Error::Invalid("invalid catalog".into()))
     }
 
     pub fn catalog_mut(&mut self) -> Result<&mut Dict> {
-        self.get_mut(self.root()?)?.as_dict_mut().ok_or_else(|| Error::Invalid("invalid catalog".into()))
+        self.get_mut(self.root()?)?
+            .as_dict_mut()
+            .ok_or_else(|| Error::Invalid("invalid catalog".into()))
     }
 
     /// Stage several edits and publish them together only on success.
@@ -152,7 +169,9 @@ impl Document {
 
     /// Read a document information dictionary field, such as Title or Author.
     pub fn metadata(&self, key: &str) -> Result<Option<String>> {
-        let Some(info) = self.trailer.get("Info") else { return Ok(None) };
+        let Some(info) = self.trailer.get("Info") else {
+            return Ok(None);
+        };
         let Some(value) = self.resolve(info)?.as_dict().and_then(|d| d.get(key)) else {
             return Ok(None);
         };
@@ -164,13 +183,21 @@ impl Document {
         let id = match self.trailer.get("Info").and_then(Object::as_ref_id) {
             Some(id) => id,
             None => {
-                let dict = self.trailer.get("Info").and_then(Object::as_dict).cloned().unwrap_or_default();
+                let dict = self
+                    .trailer
+                    .get("Info")
+                    .and_then(Object::as_dict)
+                    .cloned()
+                    .unwrap_or_default();
                 let id = self.add_object(dict);
                 self.trailer.insert("Info", id);
                 id
             }
         };
-        let d = self.get_mut(id)?.as_dict_mut().ok_or_else(|| Error::Invalid("invalid /Info".into()))?;
+        let d = self
+            .get_mut(id)?
+            .as_dict_mut()
+            .ok_or_else(|| Error::Invalid("invalid /Info".into()))?;
         d.insert(key, Object::text(value));
         Ok(())
     }
@@ -212,5 +239,7 @@ fn save_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
         }
         return Ok(());
     }
-    Err(Error::Invalid("could not reserve a temporary output file".into()))
+    Err(Error::Invalid(
+        "could not reserve a temporary output file".into(),
+    ))
 }
