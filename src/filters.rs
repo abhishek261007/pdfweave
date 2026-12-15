@@ -20,7 +20,7 @@ impl Document {
             let Some(value) = stream.dict.get(key) else {
                 continue;
             };
-            let items = entries(self.resolve(value)?);
+            let items = entries(Some(self.resolve(value)?));
             if items.len() > MAX_FILTERS {
                 return Err(Error::Limit("stream filter chain"));
             }
