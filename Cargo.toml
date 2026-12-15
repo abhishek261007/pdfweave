@@ -1,0 +1,14 @@
+[package]
+name = "pdfweave"
+version = "0.1.0"
+edition = "2024"
+description = "A native Rust PDF parser and object-level editing toolkit"
+license = "MIT"
+
+[dependencies]
+flate2 = "1.1"
+png = "0.18"
+ttf-parser = "0.25"
+
+[profile.release]
+lto = "thin"
