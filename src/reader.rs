@@ -319,10 +319,10 @@ fn xref_stream(data: &[u8], at: usize, entries: &mut Xref, budget: &mut Budget) 
     let bytes = budget.decode(&stream)?;
     let mut rows = bytes.chunks_exact(widths.iter().sum());
     let mut end = 0;
-    for pair in index.chunks_exact(2) {
+    for [start, count] in index.as_chunks::<2>().0 {
         let range = budget.subsection(
-            integer(pair.first(), "Index")?,
-            integer(pair.get(1), "Index")?,
+            integer(Some(start), "Index")?,
+            integer(Some(count), "Index")?,
         )?;
         if range.start < end || range.end as usize > size {
             return Err(Error::Invalid("invalid xref /Index range".into()));

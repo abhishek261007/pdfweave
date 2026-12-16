@@ -356,7 +356,7 @@ fn raster(
             .as_array()
             .filter(|a| a.len() == 2 * channels)
             .ok_or_else(|| Error::Invalid("image /Decode".into()))?;
-        for (i, pair) in values.chunks_exact(2).enumerate() {
+        for (i, pair) in values.as_chunks::<2>().0.iter().enumerate() {
             match (
                 doc.resolve(&pair[0])?.as_f64(),
                 doc.resolve(&pair[1])?.as_f64(),
@@ -537,10 +537,9 @@ fn jpeg_info(bytes: &[u8]) -> Result<JpegInfo> {
                 pixel_count(size)?;
                 progressive = marker == 0xc2;
                 components = parts;
-                for (i, part) in parts.chunks_exact(3).enumerate() {
-                    if parts[..3 * i]
-                        .chunks_exact(3)
-                        .any(|prev| prev[0] == part[0])
+                let triples = parts.as_chunks::<3>().0;
+                for (i, part) in triples.iter().enumerate() {
+                    if triples[..i].iter().any(|prev| prev[0] == part[0])
                         || !(1..=4).contains(&(part[1] >> 4))
                         || !(1..=4).contains(&(part[1] & 15))
                         || part[2] > 3
@@ -607,9 +606,11 @@ fn jpeg_info(bytes: &[u8]) -> Result<JpegInfo> {
                     return Err(invalid());
                 }
                 let mut selected = 0u8;
-                for pair in selectors.chunks_exact(2) {
+                for pair in selectors.as_chunks::<2>().0 {
                     let i = components
-                        .chunks_exact(3)
+                        .as_chunks::<3>()
+                        .0
+                        .iter()
                         .position(|part| part[0] == pair[0])
                         .ok_or_else(invalid)?;
                     let (dc, ac) = (pair[1] >> 4, pair[1] & 15);

@@ -321,9 +321,9 @@ fn destination_names(doc: &Document) -> Result<HashMap<&[u8], &Object>> {
             .checked_sub(kids.len() + pairs.len() / 2)
             .ok_or(Error::Limit("destination name tree"))?;
         pending.extend(kids);
-        for pair in pairs.chunks_exact(2) {
-            if let Some(key) = doc.resolve(&pair[0])?.as_bytes() {
-                names.insert(key, &pair[1]);
+        for [name, destination] in pairs.as_chunks::<2>().0 {
+            if let Some(key) = doc.resolve(name)?.as_bytes() {
+                names.insert(key, destination);
             }
         }
     }
