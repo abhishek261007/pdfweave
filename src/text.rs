@@ -1,5 +1,8 @@
-use crate::{Document, Error, Object, Result, content::Operation, font::FontCodec};
+use crate::{Document, Error, Object, Result, TextStyle, content::Operation, font::FontCodec};
 use std::collections::{BTreeMap, HashMap};
+
+mod search;
+pub use search::TextMatch;
 
 /// One nonempty text-showing instruction in the page's own content stream.
 /// Positions are in unrotated page coordinates, including text rise and the CTM.
@@ -60,23 +63,6 @@ impl Matrix {
     }
 }
 
-// PDF character codes are one to four bytes. A truncated code can itself
-// decode as one missing glyph, so take the longest single-code prefix.
-fn codes<'a>(font: &'a FontCodec, mut bytes: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
-    std::iter::from_fn(move || {
-        if bytes.is_empty() {
-            return None;
-        }
-        let len = (2..=bytes.len().min(4))
-            .rev()
-            .find(|&n| font.glyph_count(&bytes[..n]) == 1)
-            .unwrap_or(1);
-        let (code, rest) = bytes.split_at(len);
-        bytes = rest;
-        Some(code)
-    })
-}
-
 #[derive(Clone, Copy, Default)]
 struct Params {
     size: f64,
@@ -101,7 +87,7 @@ impl Params {
         } else if count == bytes.len() {
             bytes.iter().filter(|&&b| b == b' ').count()
         } else {
-            codes(font, bytes).filter(|&code| code == b" ").count()
+            font.glyphs(bytes).filter(|&(code, _)| code == b" ").count()
         };
         (width + count as f64 * self.char_space + spaces as f64 * self.word_space) * self.scale
     }
@@ -141,6 +127,10 @@ struct Span {
     params: Params,
     matrix: Matrix,
     pen: (f64, f64),
+    // Signed text-space distances, before the text matrix and CTM.
+    before_glyphs: f64,
+    glyph_advance: f64,
+    after_glyphs: f64,
 }
 
 impl Span {
@@ -323,7 +313,8 @@ impl PageText {
             newline = false;
             let start = text.len();
             text.push_str(&decoded);
-            let (x, y) = matrix.point(first.unwrap_or_default(), p.rise);
+            let first = first.unwrap_or_default();
+            let (x, y) = matrix.point(first, p.rise);
             let (end_x, end_y) = matrix.point(last, p.rise);
             let run = TextRun {
                 text: decoded,
@@ -343,6 +334,9 @@ impl PageText {
                 params: p,
                 matrix,
                 pen,
+                before_glyphs: first,
+                glyph_advance: last - first,
+                after_glyphs: advance - last,
             });
         }
         Ok(Self {
@@ -383,8 +377,8 @@ fn split_codes<'a>(
     mut prefix: &str,
 ) -> Result<(&'a [u8], &'a [u8])> {
     let mut n = 0;
-    for code in codes(font, bytes) {
-        let Some(rest) = prefix.strip_prefix(&font.decode(code)) else {
+    for (code, decoded) in font.glyphs(bytes) {
+        let Some(rest) = prefix.strip_prefix(decoded) else {
             break;
         };
         n += code.len();
@@ -468,8 +462,7 @@ fn rewrite(
 }
 
 // Expand quotes into their state changes before substituting a TJ array.
-fn set_show(ops: &mut Vec<Operation>, index: usize, items: Vec<Object>, rise: Option<(f64, f64)>) {
-    let original = &ops[index];
+fn quote_prefix(original: &Operation) -> Vec<Operation> {
     let mut changed = Vec::new();
     if original.operator == "\"" {
         changed.push(Operation::new("Tw", vec![original.operands[0].clone()]));
@@ -478,6 +471,11 @@ fn set_show(ops: &mut Vec<Operation>, index: usize, items: Vec<Object>, rise: Op
     if matches!(original.operator.as_str(), "'" | "\"") {
         changed.push(Operation::new("T*", vec![]));
     }
+    changed
+}
+
+fn set_show(ops: &mut Vec<Operation>, index: usize, items: Vec<Object>, rise: Option<(f64, f64)>) {
+    let mut changed = quote_prefix(&ops[index]);
     if let Some((_, new)) = rise {
         changed.push(Operation::new("Ts", vec![new.into()]));
     }
@@ -486,6 +484,37 @@ fn set_show(ops: &mut Vec<Operation>, index: usize, items: Vec<Object>, rise: Op
         changed.push(Operation::new("Ts", vec![old.into()]));
     }
     ops.splice(index..=index, changed);
+}
+
+// Restore colors explicitly: q/Q aren't portable inside BT/ET. A color can
+// require both a space selector and a subsequent component or pattern value.
+fn restore_colors(before: &[Operation], out: &mut Vec<Operation>) {
+    let mut fill = (None, None);
+    let mut stroke = (None, None);
+    let mut stack = Vec::new();
+    for op in before {
+        match op.operator.as_str() {
+            "q" => stack.push((fill, stroke)),
+            "Q" => {
+                if let Some(saved) = stack.pop() {
+                    (fill, stroke) = saved;
+                }
+            }
+            "cs" | "g" | "rg" | "k" => fill = (Some(op), None),
+            "CS" | "G" | "RG" | "K" => stroke = (Some(op), None),
+            "sc" | "scn" => fill.1 = Some(op),
+            "SC" | "SCN" => stroke.1 = Some(op),
+            _ => {}
+        }
+    }
+    for ((space, value), gray) in [(fill, "g"), (stroke, "G")] {
+        out.push(
+            space
+                .cloned()
+                .unwrap_or_else(|| Operation::new(gray, vec![0.into()])),
+        );
+        out.extend(value.cloned());
+    }
 }
 
 impl Document {
@@ -534,36 +563,20 @@ impl Document {
         replacement: &str,
         occurrence: Option<usize>,
     ) -> Result<usize> {
-        if find.is_empty() || find.contains('\n') {
-            return Err(Error::Invalid(
-                "search text must be nonempty and single-line".into(),
-            ));
-        }
+        search::validate(find)?;
         let mut layout = PageText::read(self, page)?;
         let mut edits: BTreeMap<usize, Vec<Edit<'_>>> = BTreeMap::new();
-        let mut found = 0;
         let mut count = 0;
-        for (start, _) in layout.text.match_indices(find) {
-            let end = start + find.len();
-            let first = layout.spans.partition_point(|s| s.end() <= start);
-            let past = layout.spans.partition_point(|s| s.start < end);
-            // An inferred space has no editable glyph of its own.
-            if first == past
-                || layout.spans[first].start > start
-                || layout.spans[past - 1].end() < end
-            {
+        for (found, hit) in layout.matches(find).enumerate() {
+            if occurrence.is_some_and(|n| n != found) {
                 continue;
             }
-            found += 1;
-            if occurrence.is_some_and(|n| n != found - 1) {
-                continue;
-            }
-            for i in first..past {
+            for i in hit.runs.clone() {
                 let span = &layout.spans[i];
                 edits.entry(i).or_default().push(Edit {
-                    start: start.saturating_sub(span.start),
-                    end: end.min(span.end()) - span.start,
-                    replacement: if i == first { replacement } else { "" },
+                    start: hit.start.saturating_sub(span.start),
+                    end: hit.end.min(span.end()) - span.start,
+                    replacement: if i == hit.runs.start { replacement } else { "" },
                 });
             }
             count += 1;
@@ -598,6 +611,111 @@ impl Document {
         self.set_operations(page, &layout.ops)
     }
 
+    /// Rewrite one horizontal run in [`Self::text_runs`] with a new font, size
+    /// and color. Only the new font needs to encode `text`. Its first glyph
+    /// stays at the original origin; spacing, rise and rendering mode carry over.
+    /// Later text stays in place, so a wider replacement may overlap it.
+    /// An empty string deletes the run. Line breaks are not supported.
+    pub fn replace_text_run_styled(
+        &mut self,
+        page: usize,
+        index: usize,
+        text: &str,
+        style: TextStyle,
+    ) -> Result<()> {
+        self.replace_styled(page, index, text, style, false)
+    }
+
+    /// Like [`Self::replace_text_run_styled`], but temporarily adjust horizontal
+    /// scaling (`Tz`) to match the original baseline advance, excluding leading
+    /// and trailing `TJ` adjustments. Nonempty runs need nonzero advances.
+    pub fn replace_text_run_fitted(
+        &mut self,
+        page: usize,
+        index: usize,
+        text: &str,
+        style: TextStyle,
+    ) -> Result<()> {
+        self.replace_styled(page, index, text, style, true)
+    }
+
+    fn replace_styled(
+        &mut self,
+        page: usize,
+        index: usize,
+        text: &str,
+        style: TextStyle,
+        fit: bool,
+    ) -> Result<()> {
+        if text.contains(['\n', '\r']) || !style.size.is_finite() || style.size <= 0. {
+            return Err(Error::Invalid(
+                "expected single-line text and a finite, positive font size".into(),
+            ));
+        }
+        let color = style.color.components()?;
+        let resource = style.font.resource();
+        let Some(bytes) = style.font.encode_lines(self, &resource, text)?.pop() else {
+            return self.replace_text_run(page, index, "");
+        };
+        self.transaction(|doc| {
+            let mut layout = PageText::read(doc, page)?;
+            let span = layout.span(index)?;
+            if span.run.font.is_empty() {
+                return Err(Error::Unsupported("no active Tf to restore".into()));
+            }
+            let at = span.run.operation_index;
+            let name = doc.drawing_font(page, resource)?;
+            let font = FontCodec::load(doc, &doc.page_resources(page)?, &name)?;
+            let mut p = Params {
+                size: style.size,
+                scale: 1.,
+                ..span.params
+            };
+            let natural = p.advance(&font, &bytes);
+            p.scale = span.params.scale;
+            let mut changed = quote_prefix(&layout.ops[at]);
+            if fit {
+                p.scale = span.glyph_advance / natural;
+                if !p.scale.is_finite() || p.scale == 0. {
+                    return Err(Error::Unsupported(
+                        "cannot fit a zero or nonfinite text advance".into(),
+                    ));
+                }
+                changed.push(Operation::new("Tz", vec![(100. * p.scale).into()]));
+            }
+            changed.push(Operation::new(
+                "Tf",
+                vec![Object::Name(name), style.size.into()],
+            ));
+            changed.push(Operation::new("rg", color.clone()));
+            changed.push(Operation::new("RG", color));
+
+            // TJ numbers now use the replacement's size and scale. Keep the
+            // outer shifts and compensate for the changed glyph advance in
+            // text space, without touching either matrix.
+            let mut items = Vec::new();
+            items.extend(p.adjustment(span.before_glyphs)?);
+            items.push(Object::String(bytes));
+            items.extend(p.adjustment(span.glyph_advance - natural * p.scale)?);
+            items.extend(p.adjustment(span.after_glyphs)?);
+            changed.push(Operation::new("TJ", vec![Object::Array(items)]));
+
+            changed.push(Operation::new(
+                "Tf",
+                vec![Object::name(&span.run.font), span.params.size.into()],
+            ));
+            if fit {
+                changed.push(Operation::new(
+                    "Tz",
+                    vec![(100. * span.params.scale).into()],
+                ));
+            }
+            restore_colors(&layout.ops[..at], &mut changed);
+            layout.ops.splice(at..=at, changed);
+            doc.set_operations(page, &layout.ops)
+        })
+    }
+
     /// Move a single run by a page-coordinate delta. Paired TJ adjustments and
     /// temporary text rise leave the pen and the text line matrix intact.
     pub fn move_text_run(&mut self, page: usize, index: usize, dx: f64, dy: f64) -> Result<()> {
@@ -625,7 +743,7 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Dict, Stream};
+    use crate::{Color, Dict, Font, Stream};
 
     fn page(content: &[u8]) -> Result<Document> {
         let mut doc = Document::new();
@@ -744,6 +862,134 @@ mod tests {
             doc.add_object(Stream::new(Dict::new(), cmap.to_vec())),
         );
         doc.set_resource(0, "Font", b"T", font.into())
+    }
+
+    #[test]
+    fn styled_subset_replacement_preserves_transforms_pen_and_paint() -> Result<()> {
+        let mut doc = page(
+            b"q 2 0 0 3 40 50 cm /DeviceRGB cs .25 .5 .75 scn 1 0 1 0 K
+            q 1 g 0 G Q BT /T 10 Tf 80 Tz 1 Tc 2 Tw 3 Ts 2 Tr
+            0 1 -1 0 10 20 Tm 5 -12 TD <0002> Tj
+            [125 <> -25 <0001> -50 <0002> 80 () -30] TJ <0001> Tj T* <0002> Tj ET Q",
+        )?;
+        add_cmap(
+            &mut doc,
+            b"2 beginbfchar <0001> <0041> <0002> <0042> endbfchar",
+            "Identity-H",
+        )?;
+        let old = doc.text_runs(0)?;
+        assert!(doc.replace_text_run(0, 1, "L €").is_err());
+        let style = TextStyle::new(Font::CourierBold, 16.).with_color(Color::BLUE);
+        doc.replace_text_run_styled(0, 1, "L €", style)?;
+        let doc = Document::from_bytes(&doc.to_bytes()?)?;
+        assert_eq!(doc.extract_text(0)?, "BL €A\nB");
+        let runs = doc.text_runs(0)?;
+        assert_eq!(runs.len(), old.len());
+        for (i, run) in runs.iter().enumerate() {
+            near(run.x, old[i].x);
+            near(run.y, old[i].y);
+            assert_eq!(run.render_mode, 2);
+            if i != 1 {
+                assert_eq!(run.font, b"T");
+                near(run.font_size, 10.);
+                near(run.width, old[i].width);
+            }
+        }
+        assert_ne!(runs[1].font, b"T");
+        near(runs[1].font_size, 16.);
+        near(runs[1].width, (3. * 0.6 * 16. + 3. + 2.) * 0.8 * 3.);
+        let ops = doc.operations(0)?;
+        let at = runs[1].operation_index;
+        assert_eq!(ops[at].operator, "TJ");
+        assert_eq!(ops.iter().filter(|op| op.operator == "BT").count(), 1);
+        assert!(!ops.iter().any(|op| op.operator == "re"));
+        for op in crate::parse_content(b"0.0 0.0 1.0 rg 0.0 0.0 1.0 RG")? {
+            assert!(ops[runs[0].operation_index + 1..at].contains(&op));
+        }
+        let restored = &ops[at + 1..runs[2].operation_index];
+        assert!(restored.ends_with(&crate::parse_content(
+            b"/DeviceRGB cs .25 .5 .75 scn 1 0 1 0 K"
+        )?));
+        Ok(())
+    }
+
+    #[test]
+    fn styled_embedded_font_handles_both_quotes_and_word_spacing() -> Result<()> {
+        let mut doc = page(
+            br#"BT /F 10 Tf 75 Tz 13 TL 10 200 Td (before) Tj (first) ' (old) Tj
+            4 2 (second) " (after ) Tj T* (line) Tj ET"#,
+        )?;
+        let old = doc.text_runs(0)?;
+        let mut font = Object::parse(
+            b"<< /Subtype /Type0 /Encoding /Identity-H /DescendantFonts [<< /DW 500 /W [1 [750]] >>] >>",
+        )?;
+        let map = b"2 beginbfchar <0001> <03A9> <0020> <0020> endbfchar";
+        let unicode = doc.add_object(Stream::new(Dict::new(), map.to_vec()));
+        font.as_dict_mut().unwrap().insert("ToUnicode", unicode);
+        let id = doc.add_object(font);
+        let style = TextStyle::new(Font::Embedded(id), 16.);
+        doc.replace_text_run_styled(0, 1, "Ω", style)?;
+        doc.replace_text_run_styled(0, 2, "Ω", style)?;
+        doc.replace_text_run_styled(0, 3, "Ω Ω", style)?;
+        let doc = Document::from_bytes(&doc.to_bytes()?)?;
+        assert_eq!(doc.extract_text(0)?, "before\nΩΩ\nΩ Ωafter \nline");
+        let runs = doc.text_runs(0)?;
+        let resources = doc.page_resources(0)?;
+        let fonts = resources.get("Font").unwrap().as_dict().unwrap();
+        assert_eq!(fonts.len(), 2);
+        assert_eq!(fonts.get(&runs[3].font), Some(&Object::Ref(id)));
+        // Tw doesn't apply to the two-byte <0020>, but Tc still does.
+        near(runs[3].width, (2. * 16. + 3. * 2.) * 0.75);
+        for (i, run) in runs.iter().enumerate() {
+            near(run.x, old[i].x);
+            near(run.y, old[i].y);
+            if i >= 4 {
+                near(run.width, old[i].width);
+                assert_eq!(run.font, b"F");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fitted_run_excludes_outer_adjustments_and_restores_scale() -> Result<()> {
+        let mut doc = page(
+            b"BT /F 10 Tf 1 Tc 2 Tw 60 Tz .5 1 -1 .5 10 20 Tm
+            [200 (a) -80 (b) -75] TJ (tail) Tj ET",
+        )?;
+        let old = doc.text_runs(0)?;
+        doc.replace_text_run_fitted(0, 0, "long word", TextStyle::new(Font::TimesBold, 20.))?;
+        assert_eq!(doc.extract_text(0)?, "long wordtail");
+        for (run, before) in doc.text_runs(0)?.iter().zip(&old) {
+            near(run.x, before.x);
+            near(run.y, before.y);
+            near(run.end_x, before.end_x);
+            near(run.end_y, before.end_y);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_styled_edits_roll_back_resources_and_content() -> Result<()> {
+        let mut doc = page(b"BT /F 10 Tf -5 Tc (A) Tj 0 Tc (tail) Tj ET")?;
+        let original = doc.to_bytes()?;
+        let count = doc.objects().len();
+        let style = TextStyle::new(Font::TimesRoman, 16.);
+        for invalid in ["a\nb", "a\r", "漢"] {
+            assert!(doc.replace_text_run_styled(0, 0, invalid, style).is_err());
+        }
+        for invalid in [
+            TextStyle::new(Font::Courier, f64::NAN),
+            TextStyle::new(Font::Embedded(doc.page_id(0)?), 12.),
+            style.with_color(Color::rgb(0., 1.1, 0.)),
+        ] {
+            assert!(doc.replace_text_run_styled(0, 0, "B", invalid).is_err());
+        }
+        // A zero target advance fails after staging the replacement font.
+        assert!(doc.replace_text_run_fitted(0, 0, "B", style).is_err());
+        assert_eq!(doc.objects().len(), count);
+        assert_eq!(doc.to_bytes()?, original);
+        Ok(())
     }
 
     #[test]

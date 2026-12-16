@@ -65,7 +65,7 @@ impl Color {
         Self::rgb(r as f64 / 255., g as f64 / 255., b as f64 / 255.)
     }
 
-    fn components(self) -> Result<Vec<Object>> {
+    pub(crate) fn components(self) -> Result<Vec<Object>> {
         let rgb = [self.r, self.g, self.b];
         if !rgb.iter().all(|c| (0.0..=1.0).contains(c)) {
             return Err(Error::Invalid("RGB components must be in 0..=1".into()));
@@ -293,13 +293,16 @@ impl Document {
     /// Add an editable highlight over a horizontal span, with a translucent
     /// normal appearance so viewers can display it without synthesizing one.
     pub fn add_highlight(&mut self, page: usize, rect: Rect, color: Color) -> Result<ObjId> {
-        let bounds @ [left, bottom, right, top] = rect.bounds()?;
-        let mut highlight = annotation("Highlight", bounds);
+        let [left, bottom, right, top] = rect.bounds()?;
+        self.highlight_quads(page, rect, &[[left, top, right, top, left, bottom, right, bottom]], color)
+    }
+
+    pub(crate) fn highlight_quads(
+        &mut self, page: usize, rect: Rect, quads: &[[f64; 8]], color: Color,
+    ) -> Result<ObjId> {
+        let mut highlight = annotation("Highlight", rect.bounds()?);
         // Acrobat's text markup convention: upper edge, then lower edge.
-        highlight.insert(
-            "QuadPoints",
-            numbers([left, top, right, top, left, bottom, right, bottom]),
-        );
+        highlight.insert("QuadPoints", quads.iter().copied().flat_map(numbers).collect::<Vec<_>>());
         let rgb = color.components()?;
         highlight.insert("C", rgb.clone());
         highlight.insert("CA", 0.4);
@@ -316,12 +319,18 @@ impl Document {
         form.insert("Subtype", Object::name("Form"));
         form.insert("BBox", numbers([0., 0., rect.width, rect.height]));
         form.insert("Resources", resources);
-        let ops = [
+        let mut ops = vec![
             Operation::new("gs", vec![Object::name("Highlight")]),
             Operation::new("rg", rgb),
-            Rect::new(0., 0., rect.width, rect.height).path(),
-            Operation::new("f", vec![]),
         ];
+        for q in quads {
+            for i in [0, 2, 6, 4] {
+                let point = numbers([q[i] - rect.x, q[i + 1] - rect.y]);
+                ops.push(Operation::new(if i == 0 { "m" } else { "l" }, point));
+            }
+            ops.push(Operation::new("h", vec![]));
+        }
+        ops.push(Operation::new("f", vec![]));
         let appearance = Stream::new(form, encode_content(&ops)?);
         self.attach_annotation(page, highlight, Some(appearance))
     }
@@ -333,15 +342,13 @@ impl Document {
         appearance: Option<Stream>,
     ) -> Result<ObjId> {
         // An indirect /Annots array may be shared by several pages.
-        let existing = self
-            .page_dict(page)?
-            .get("Annots")
-            .map(|a| self.resolve(a))
-            .transpose()?;
-        let mut refs = match existing {
-            None | Some(Object::Null) => Vec::new(),
-            Some(Object::Array(items)) => items.clone(),
-            _ => return Err(Error::Invalid("page /Annots is not an array".into())),
+        let replacement = match self.page_dict(page)?.get("Annots") {
+            Some(Object::Array(_)) => None,
+            other => match other.map(|a| self.resolve(a)).transpose()? {
+                None | Some(Object::Null) => Some(Vec::new()),
+                Some(Object::Array(items)) => Some(items.clone()),
+                _ => return Err(Error::Invalid("page /Annots is not an array".into())),
+            }
         };
         annot.insert("P", self.page_id(page)?);
         if let Some(stream) = appearance {
@@ -350,8 +357,13 @@ impl Document {
             annot.insert("AP", ap);
         }
         let id = self.add_object(annot);
-        refs.push(id.into());
-        self.page_dict_mut(page)?.insert("Annots", refs);
+        let leaf = self.edit_leaf(page)?;
+        if let Some(refs) = replacement {
+            leaf.insert("Annots", refs);
+        }
+        if let Some(Object::Array(refs)) = leaf.get_mut("Annots") {
+            refs.push(id.into());
+        }
         Ok(id)
     }
 }
@@ -366,7 +378,7 @@ fn annotation(subtype: &str, bounds: [f64; 4]) -> Dict {
 }
 
 impl Font {
-    fn resource(self) -> Object {
+    pub(crate) fn resource(self) -> Object {
         let base = match self {
             Font::Helvetica => "Helvetica",
             Font::HelveticaBold => "Helvetica-Bold",
@@ -395,7 +407,7 @@ impl Font {
         Object::Dict(d)
     }
 
-    fn encode_lines(self, doc: &Document, resource: &Object, text: &str) -> Result<Vec<Vec<u8>>> {
+    pub(crate) fn encode_lines(self, doc: &Document, resource: &Object, text: &str) -> Result<Vec<Vec<u8>>> {
         match self {
             Font::Embedded(id) => {
                 if !doc.get(id)?.as_dict().and_then(|d| d.get("Subtype")).is_some_and(|s| s.is_name("Type0")) {
@@ -417,7 +429,7 @@ impl Font {
 }
 
 impl Document {
-    fn drawing_font(&mut self, page: usize, font: Object) -> Result<Vec<u8>> {
+    pub(crate) fn drawing_font(&mut self, page: usize, font: Object) -> Result<Vec<u8>> {
         let resources = self.page_resources(page)?;
         let fonts = resources
             .get("Font")

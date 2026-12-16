@@ -95,7 +95,7 @@ impl Document {
             .ok_or_else(|| invalid("expected page dictionary"))
     }
 
-    fn edit_leaf(&mut self, index: usize) -> Result<&mut Dict> {
+    pub(crate) fn edit_leaf(&mut self, index: usize) -> Result<&mut Dict> {
         let id = self.page_id(index)?;
         self.edit_object(id)?
             .as_dict_mut()
