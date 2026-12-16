@@ -1,6 +1,31 @@
 # PDFWeave
 
-PDFWeave is a Rust library and CLI for native PDF editing. It works on the PDF object graph and content streams directly (no rasterization, no external PDF SDK), with `#![forbid(unsafe_code)]`.
+PDFWeave is a Rust library and command-line editor that reads and rewrites PDF objects and content streams. Replacements change the text-showing instructions themselves. Pages, text, and vector drawings stay editable. The crate uses `#![forbid(unsafe_code)]` and has its own PDF parser and writer.
+
+## Quick start
+
+From the directory containing `Cargo.toml`, with a current stable Rust toolchain:
+
+```powershell
+cargo build --release --locked
+cargo test --locked
+cargo run --release --example proof -- proof.pdf
+```
+
+On Windows the executable is `target\release\pdfweave.exe`. On Linux or macOS use `target/release/pdfweave`. If you have the Windows release archive, run `.\pdfweave.exe --help` from the extracted directory.
+
+The [proof example](examples/proof.rs) creates a print proof with a measured paragraph, two interactive fields, a bookmark and an embedded CSV. It then reopens the PDF, replaces a word, highlights a phrase and fills both fields. Try these commands on the result:
+
+```powershell
+$pw = if (Test-Path .\pdfweave.exe) { ".\pdfweave.exe" } else { ".\target\release\pdfweave.exe" }
+& $pw find proof.pdf "Coastal atlas"
+& $pw fields proof.pdf
+& $pw edit proof.pdf revised.pdf replace 1 "500" "850" -- fill Reviewer "Jamie Lee" -- note 1 480 325 "Confirm quantity"
+& $pw flatten revised.pdf print.pdf
+& $pw get-file revised.pdf specifications.csv extracted.csv
+```
+
+`edit` executes actions from left to right, loading and saving only once. If one action fails the destination is not written. Later actions see earlier edits, so page and run indices may change. A standalone command has the form `pdfweave COMMAND IN OUT [ARGS...]`.
 
 ## What it can do
 
@@ -8,77 +33,93 @@ PDFWeave is a Rust library and CLI for native PDF editing. It works on the PDF o
 - Decode common stream filters (`FlateDecode`, `LZWDecode`, `ASCII85Decode`, `ASCIIHexDecode`, `RunLengthDecode`) with predictor support and hard output limits.
 - Inspect and edit page trees: page count/ids, boxes, rotation, insert/remove/move/duplicate/extract/import pages.
 - Read and rewrite content streams as structured operations (`parse_content` / `encode_content`).
-- Extract text runs with positions/fonts; replace text in native text-showing operators (`Tj`/`TJ`/`'`/`"`), preserving untouched content where possible.
-- Draw native text, lines, rectangles, links, highlights, and sticky notes. Embed TrueType fonts for Unicode text (when font data permits).
+- Search, highlight, move and replace native text (`Tj`/`TJ`/`'`/`"`). Switch fonts or fit a replacement into an existing run's baseline width.
+- Measure and wrap text in a box. Draw lines, rectangles, links, highlights and sticky notes. Inspect, move and remove annotations.
+- Embed standalone TrueType fonts with a Unicode map. Stamp a cropped or rotated page as a reusable vector Form XObject, with opacity.
 - List/replace/draw image XObjects (JPEG pass-through and PNG encode/decode paths), including page-local resource replacement.
-- Read and set AcroForm field values (text/choice/button support where representable) and regenerate appearances.
+- Create text and checkbox fields, fill AcroForm text/choice/button fields, regenerate appearances, and flatten supported widgets into page content.
+- List, extract, add and remove embedded file attachments.
 - Read/set bookmarks and add clickable internal page links.
-- Move/resize/delete placed image/form XObjects by occurrence.
+- Move, resize and delete placed image/form XObjects by occurrence. Replace text in one instance of a shared Form XObject.
+- Group changes into a transaction, or use `Editor` for bounded undo/redo.
 - Save as a compact full rewrite or as an incremental append (`save_incremental`) to preserve original bytes/revisions.
-
-## Build
-
-```powershell
-cd C:\Users\abhis\projects\pdfweave
-cargo test
-cargo run -- --help
-```
 
 ## CLI
 
+Pages start at **1** in the CLI. Run, annotation, placement and match indices start at **0**. Coordinates are unrotated page units, typically points from the bottom left. Run `pdfweave --help` for all commands.
+
 ```powershell
-# Inspect
-cargo run -- info input.pdf
-cargo run -- text input.pdf 1
-cargo run -- runs input.pdf 1
-cargo run -- objects input.pdf 1
+# Find a word across all pages, or inspect runs on page 1
+& $pw find input.pdf "Draft"
+& $pw runs input.pdf 1
+& $pw replace-all input.pdf output.pdf "Draft" "Final"
+& $pw replace-one input.pdf output.pdf 1 0 "Draft" "Final"
 
-# Edit
-cargo run -- replace input.pdf out.pdf 1 "old" "new"
-cargo run -- add-text input.pdf out.pdf 1 72 720 14 "Hello"
-cargo run -- rotate input.pdf out.pdf 1 90
-cargo run -- crop input.pdf out.pdf 1 36 36 540 720
-cargo run -- extract input.pdf out.pdf 1,3,5
-cargo run -- merge out.pdf a.pdf b.pdf
-cargo run -- metadata input.pdf out.pdf Title "My Title"
+# Change an entire run's font and fit its existing width
+& $pw fit-run input.pdf output.pdf 1 0 16 "Revised title" C:\Windows\Fonts\arial.ttf
+& $pw text-box input.pdf output.pdf 1 54 620 360 90 12 "A paragraph to wrap."
 
-# Keep original bytes/revisions (append-only)
-cargo run -- --incremental replace input.pdf out.pdf 1 "old" "new"
+# Combine pages, or use page 2 as a translucent background on page 1
+& $pw extract input.pdf output.pdf 3,1,4
+& $pw merge a.pdf combined.pdf b.pdf c.pdf
+& $pw stamp input.pdf output.pdf 1 2 72 72 150 200 0.3 background
+
+# Append a revision, preserving the original file as a byte prefix
+& $pw --incremental add-text input.pdf output.pdf 1 72 720 14 "Reviewed"
 ```
 
-## Library example
+## Rust library
+
+Use a path dependency in a neighboring crate:
+
+```toml
+[dependencies]
+pdfweave = { path = "../pdfweave" }
+```
+
+All Rust API indices are **zero-based**.
 
 ```rust
-use pdfweave::{Document, Rect, Result};
+use pdfweave::{Color, Document, Editor, Result};
 
 fn main() -> Result<()> {
-    let mut doc = Document::load("input.pdf")?;
-    doc.replace_text(0, "Draft", "Final")?;
-    doc.draw_text(0, "Approved", 72.0, 72.0, 12.0)?;
-    doc.set_crop_box(0, Rect::new(36.0, 36.0, 540.0, 720.0))?;
-    doc.save("output.pdf")?; // or doc.save_incremental(...)
-    Ok(())
+    let mut editor = Editor::new(Document::load("input.pdf")?, 20);
+    editor.edit("Approve", |doc| {
+        doc.replace_text_all("Draft", "Final")?;
+        doc.highlight_text(0, "Final", Color::YELLOW)?;
+        doc.set_metadata("Subject", "Approved")
+    })?;
+    editor.document().save("output.pdf")
 }
 ```
 
-## Design notes
+Use `editor.undo()` and `editor.redo()` to traverse actions. For a single atomic operation without history, use `Document::transaction`. `cargo doc --no-deps --open` generates the API reference.
 
-- Object graph is mutable (`Document` owns/edits `Object`/`Dict`/`Stream` values by `ObjId`).
-- Edits are transactional in key APIs (`transaction`) so failed edits do not leave half-mutated documents.
-- Decoding is bounded to reduce malformed-PDF memory blowups.
-- Unknown/unsupported features are intended to be preserved where possible (especially on incremental save).
+### Choosing an edit
 
-## Limits / honesty
+| Goal | API | Behavior |
+| --- | --- | --- |
+| Find a phrase | `find_text` / `search_text` | Literal, case-sensitive matches. Results include run ranges, occurrence indices and page-space quadrilaterals. |
+| Keep the original font | `replace_text` / `replace_text_occurrence` | Preserves later pen positions. Long replacements can overlap nearby content. |
+| Change font, size or color | `replace_text_run_styled` | Rewrites one entire run, restoring the previous text state afterwards. |
+| Keep the old width | `replace_text_run_fitted` | Adjusts horizontal scaling for one run. |
+| Edit a reusable drawing | `extract_form_text` / `replace_form_text` | Targets a single directly placed Form XObject. |
+| Make a lower-level edit | `operations` / `set_operations` | Read and rewrite a page's operator list. `get` / `get_mut` expose raw objects by `ObjId`. |
 
-This is a native from-scratch editor, not a full Adobe Acrobat clone. Real-world PDF support is broad but incomplete:
+### Saving and verification
+
+`save` writes the reachable objects to a new PDF, dropping old revisions and unreferenced objects. `save_incremental` appends changed objects and a new cross-reference table to a loaded source; old content is recoverable. Neither operation constitutes secure redaction. `set_metadata` edits the Info dictionary rather than synchronizing an independent XMP packet.
+
+`cargo run --release --example verify -- input.pdf --text` compares page geometry, decoded content, operator round trips and extracted text across a full rewrite without writing over the file.
+
+## Scope
 
 - Encrypted PDFs are currently rejected.
-- Text replacement depends on fonts/encoding/maps available in the PDF; glyphs not representable by the target font/encoding may error instead of corrupting output.
-- Complex layout reflow, OCR, redaction by content removal guarantees, color management, transparency groups, and full tagged-PDF semantic editing are limited.
-- Form appearance generation is practical but not pixel-identical to Acrobat for every field type.
-- Image decode support focuses on common cases (JPEG/PNG paths); exotic color spaces/filters may be unsupported.
-- Always verify edited output for your document class.
+- Direct-page search follows content order, with inferred spaces and line breaks. Search geometry uses horizontal advances and estimated em heights. Scanned images require separate OCR.
+- Existing subset fonts can lack glyphs. Supply a different font to `fit-run` or `restyle`. TrueType embedding maps supplied characters individually; no complex-script shaping or bidirectional layout is applied.
+- Text boxes wrap new content; arbitrary existing page layouts are not automatically reflowed. Page import copies page resources, not catalog-level forms, outlines or structure trees.
+- Raster extraction targets JPEG and common grayscale/RGB images. Unsupported stream payloads can still pass through without decoding.
 
 ## License
 
-MIT (see `Cargo.toml`).
+MIT

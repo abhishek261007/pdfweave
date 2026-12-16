@@ -294,15 +294,27 @@ impl Document {
     /// normal appearance so viewers can display it without synthesizing one.
     pub fn add_highlight(&mut self, page: usize, rect: Rect, color: Color) -> Result<ObjId> {
         let [left, bottom, right, top] = rect.bounds()?;
-        self.highlight_quads(page, rect, &[[left, top, right, top, left, bottom, right, bottom]], color)
+        self.highlight_quads(
+            page,
+            rect,
+            &[[left, top, right, top, left, bottom, right, bottom]],
+            color,
+        )
     }
 
     pub(crate) fn highlight_quads(
-        &mut self, page: usize, rect: Rect, quads: &[[f64; 8]], color: Color,
+        &mut self,
+        page: usize,
+        rect: Rect,
+        quads: &[[f64; 8]],
+        color: Color,
     ) -> Result<ObjId> {
         let mut highlight = annotation("Highlight", rect.bounds()?);
         // Acrobat's text markup convention: upper edge, then lower edge.
-        highlight.insert("QuadPoints", quads.iter().copied().flat_map(numbers).collect::<Vec<_>>());
+        highlight.insert(
+            "QuadPoints",
+            quads.iter().copied().flat_map(numbers).collect::<Vec<_>>(),
+        );
         let rgb = color.components()?;
         highlight.insert("C", rgb.clone());
         highlight.insert("CA", 0.4);
@@ -348,7 +360,7 @@ impl Document {
                 None | Some(Object::Null) => Some(Vec::new()),
                 Some(Object::Array(items)) => Some(items.clone()),
                 _ => return Err(Error::Invalid("page /Annots is not an array".into())),
-            }
+            },
         };
         annot.insert("P", self.page_id(page)?);
         if let Some(stream) = appearance {
@@ -407,10 +419,20 @@ impl Font {
         Object::Dict(d)
     }
 
-    pub(crate) fn encode_lines(self, doc: &Document, resource: &Object, text: &str) -> Result<Vec<Vec<u8>>> {
+    pub(crate) fn encode_lines(
+        self,
+        doc: &Document,
+        resource: &Object,
+        text: &str,
+    ) -> Result<Vec<Vec<u8>>> {
         match self {
             Font::Embedded(id) => {
-                if !doc.get(id)?.as_dict().and_then(|d| d.get("Subtype")).is_some_and(|s| s.is_name("Type0")) {
+                if !doc
+                    .get(id)?
+                    .as_dict()
+                    .and_then(|d| d.get("Subtype"))
+                    .is_some_and(|s| s.is_name("Type0"))
+                {
                     return Err(Error::Invalid(format!("{id} is not a Type 0 font")));
                 }
             }

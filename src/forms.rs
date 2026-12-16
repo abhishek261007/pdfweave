@@ -4,6 +4,8 @@ use crate::{
 };
 use std::collections::HashSet;
 
+mod widgets;
+
 /// The effective field type, including button subtypes selected by `/Ff`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FieldKind {
@@ -259,6 +261,10 @@ fn fields<'a>(doc: &'a Document, form: &Node<'a>) -> Result<Vec<Field<'a>>> {
                 branch = true;
                 pending.push((kid, name.clone(), ancestors.clone()));
             }
+        }
+        if branch && !widgets.is_empty() {
+            // Continuing down just the field branches would lose these widgets.
+            return Err(Error::Invalid("mixed field and widget /Kids".into()));
         }
         if !branch {
             if widgets.is_empty() && node.is_widget() {
@@ -648,8 +654,10 @@ impl Field<'_> {
         let mut resources = Dict::new();
         resources.insert("Font", fonts);
         let cells = if flags & (COMB | MULTILINE | PASSWORD) == COMB {
-            self.attr(doc, "MaxLen")?.and_then(Object::as_i64)
-                .and_then(|n| usize::try_from(n).ok()).filter(|&n| n > 0)
+            self.attr(doc, "MaxLen")?
+                .and_then(Object::as_i64)
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n > 0)
         } else {
             None
         };
@@ -663,8 +671,9 @@ impl Field<'_> {
             cells,
         };
         for widget in &self.widgets {
-            let mut stream = style.render(doc, widget.dict, display)?;
-            stream.dict.insert("Resources", resources.clone());
+            let stream = doc.widget_appearance(widget.dict, resources.clone(), |ops, w, h| {
+                style.draw_text(ops, display, w, h)
+            })?;
             let mut ap = entry(doc, widget.dict, "AP")?
                 .and_then(Object::as_dict)
                 .cloned()
@@ -681,7 +690,10 @@ impl Field<'_> {
 impl TextStyle {
     fn runs(&self, text: &str, width: f64, size: f64) -> Result<Vec<Vec<u8>>> {
         if self.cells.is_some() {
-            return text.chars().map(|c| self.codec.encode(c.encode_utf8(&mut [0; 4]))).collect();
+            return text
+                .chars()
+                .map(|c| self.codec.encode(c.encode_utf8(&mut [0; 4])))
+                .collect();
         }
         if !self.multiline {
             return Ok(vec![self.codec.encode(text)?]);
@@ -704,24 +716,29 @@ impl TextStyle {
         }
         Ok(lines)
     }
+}
 
-    fn render(&self, doc: &Document, widget: &Dict, text: &str) -> Result<Stream> {
-        let invalid = || Error::Invalid("invalid widget /Rect".into());
-        let rect = entry(doc, widget, "Rect")?
-            .and_then(Object::as_array)
-            .filter(|a| a.len() == 4)
-            .ok_or_else(invalid)?;
-        let coord = |i: usize| doc.resolve(&rect[i])?.as_f64().ok_or_else(invalid);
-        let mut w = (coord(2)? - coord(0)?).abs();
-        let mut h = (coord(3)? - coord(1)?).abs();
+impl Document {
+    // Text and button appearances share the widget's local coordinate system,
+    // background and border. Each stream carries its own resources.
+    fn widget_appearance(
+        &self,
+        widget: &Dict,
+        resources: Dict,
+        paint: impl FnOnce(&mut Vec<Operation>, f64, f64) -> Result<()>,
+    ) -> Result<Stream> {
+        let [x0, y0, x1, y1] = coordinates(self, widget, "Rect")?;
+        let mut w = (x1 - x0).abs();
+        let mut h = (y1 - y0).abs();
         if !w.is_finite() || !h.is_finite() || w <= 0. || h <= 0. {
-            return Err(invalid());
+            return Err(Error::Invalid("invalid widget /Rect".into()));
         }
         let mut form = Dict::new();
         form.insert("Type", Object::name("XObject"));
         form.insert("Subtype", Object::name("Form"));
         form.insert("FormType", 1);
-        let mk = entry(doc, widget, "MK")?.and_then(Object::as_dict);
+        form.insert("Resources", resources);
+        let mk = entry(self, widget, "MK")?.and_then(Object::as_dict);
         let rotation = mk
             .and_then(|d| d.get("R"))
             .and_then(Object::as_i64)
@@ -743,7 +760,7 @@ impl TextStyle {
         let mut ops = vec![numbers("q", &[])];
         if let Some(mk) = mk {
             for (key, fill) in [("BG", true), ("BC", false)] {
-                let Some(color) = entry(doc, mk, key)?.and_then(Object::as_array) else {
+                let Some(color) = entry(self, mk, key)?.and_then(Object::as_array) else {
                     continue;
                 };
                 if !color.iter().all(|v| v.as_f64().is_some()) {
@@ -760,7 +777,7 @@ impl TextStyle {
                     ops.push(numbers("re", &[0., 0., w, h]));
                     ops.push(numbers("f", &[]));
                 } else {
-                    let bw = entry(doc, widget, "BS")?
+                    let bw = entry(self, widget, "BS")?
                         .and_then(Object::as_dict)
                         .and_then(|d| d.get("W"))
                         .and_then(Object::as_f64)
@@ -774,11 +791,30 @@ impl TextStyle {
                 }
             }
         }
-        self.draw_text(&mut ops, text, w, h)?;
+        paint(&mut ops, w, h)?;
         ops.push(numbers("Q", &[]));
         Ok(Stream::new(form, encode_content(&ops)?))
     }
+}
 
+fn coordinates<const N: usize>(doc: &Document, dict: &Dict, key: &str) -> Result<[f64; N]> {
+    let invalid = || Error::Invalid(format!("invalid appearance /{key}"));
+    let values = entry(doc, dict, key)?
+        .and_then(Object::as_array)
+        .filter(|a| a.len() == N)
+        .ok_or_else(invalid)?;
+    let mut result = [0.; N];
+    for (n, value) in result.iter_mut().zip(values) {
+        *n = doc
+            .resolve(value)?
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .ok_or_else(invalid)?;
+    }
+    Ok(result)
+}
+
+impl TextStyle {
     fn draw_text(&self, ops: &mut Vec<Operation>, text: &str, w: f64, h: f64) -> Result<()> {
         let pad = 2_f64.min(w.min(h) / 8.);
         let width = w - 2. * pad;
@@ -813,8 +849,13 @@ impl TextStyle {
         } else {
             h / 2. - size * 0.35
         };
-        let align = match self.align { 1 => 0.5, 2 => 1., _ => 0. };
-        let first_cell = (self.cells.unwrap_or(0).saturating_sub(runs.len()) as f64 * align).floor();
+        let align = match self.align {
+            1 => 0.5,
+            2 => 1.,
+            _ => 0.,
+        };
+        let first_cell =
+            (self.cells.unwrap_or(0).saturating_sub(runs.len()) as f64 * align).floor();
         for (i, bytes) in runs.into_iter().enumerate() {
             let advance = size * self.codec.width(&bytes);
             let x = match cell_width {

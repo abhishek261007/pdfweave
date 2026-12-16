@@ -203,10 +203,18 @@ impl Document {
             return Err(Error::Invalid("placement is not a Form XObject".into()));
         }
         let resources = self.page_resources(page)?;
-        let group = resources.get("XObject").ok_or_else(|| Error::Invalid("missing XObjects".into()))?;
-        let value = self.resolve(group)?.as_dict().and_then(|d| d.get(&placement.name))
+        let group = resources
+            .get("XObject")
+            .ok_or_else(|| Error::Invalid("missing XObjects".into()))?;
+        let value = self
+            .resolve(group)?
+            .as_dict()
+            .and_then(|d| d.get(&placement.name))
             .ok_or_else(|| Error::Invalid("missing Form XObject".into()))?;
-        let stream = self.resolve(value)?.as_stream().ok_or_else(|| Error::Invalid("expected form stream".into()))?;
+        let stream = self
+            .resolve(value)?
+            .as_stream()
+            .ok_or_else(|| Error::Invalid("expected form stream".into()))?;
         let mut view = self.clone();
         let leaf = view.page_dict_mut(page)?;
         leaf.insert("Contents", value.clone());
@@ -219,17 +227,27 @@ impl Document {
     /// Read text inside one directly drawn Form XObject.
     pub fn extract_form_text(&self, page: usize, occurrence: usize) -> Result<String> {
         let placements = self.placements(page)?;
-        let item = placements.get(occurrence).ok_or_else(|| Error::Invalid("placement index out of range".into()))?;
+        let item = placements
+            .get(occurrence)
+            .ok_or_else(|| Error::Invalid("placement index out of range".into()))?;
         let (view, _) = self.form_view(page, item)?;
         view.extract_text(page)
     }
 
     /// Replace text only in this instance of a reusable Form XObject. Other
     /// `Do` operators keep the original resource, even on the same page.
-    pub fn replace_form_text(&mut self, page: usize, occurrence: usize, find: &str, replacement: &str) -> Result<usize> {
+    pub fn replace_form_text(
+        &mut self,
+        page: usize,
+        occurrence: usize,
+        find: &str,
+        replacement: &str,
+    ) -> Result<usize> {
         let mut ops = self.operations(page)?;
         let placements = self.placements_in(page, &ops)?;
-        let item = placements.get(occurrence).ok_or_else(|| Error::Invalid("placement index out of range".into()))?;
+        let item = placements
+            .get(occurrence)
+            .ok_or_else(|| Error::Invalid("placement index out of range".into()))?;
         let (mut view, dict) = self.form_view(page, item)?;
         let count = view.replace_text(page, find, replacement)?;
         if count != 0 {
