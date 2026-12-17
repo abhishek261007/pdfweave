@@ -1,6 +1,6 @@
 use crate::{
     app::Action,
-    edit::{Item, Mode, Selection, Workspace},
+    edit::{Item, Mode, Selection, TextTarget, Tool, Workspace},
     theme::{self, hint, section},
 };
 use eframe::egui::{self, Button, Color32, ComboBox, DragValue, Frame, RichText, TextEdit, Ui};
@@ -12,6 +12,31 @@ pub fn show(ctx: &egui::Context, file: &mut Workspace, action: &mut Option<Actio
         .width_range(285.0..=420.0)
         .frame(Frame::new().fill(Color32::WHITE).inner_margin(18))
         .show(ctx, |ui| {
+            ui.add_enabled_ui(!file.pending(), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().button_padding.x = 7.;
+                    for (tool, label, tip) in [
+                        (Tool::Objects, "Objects", "Click to inspect, drag to move"),
+                        (
+                            Tool::SelectText,
+                            "Select text",
+                            "Drag a box around the words to copy, highlight or edit",
+                        ),
+                        (Tool::AddText, "Add text", "Drag a box for a new paragraph"),
+                    ] {
+                        if ui
+                            .selectable_label(file.tool == tool, label)
+                            .on_hover_text(tip)
+                            .clicked()
+                            && file.tool != tool
+                        {
+                            file.tool = tool;
+                            file.selection = None;
+                        }
+                    }
+                });
+            });
+            ui.separator();
             ui.horizontal(|ui| {
                 ui.heading("Inspector");
                 if file.selection.is_some() {
@@ -27,25 +52,45 @@ pub fn show(ctx: &egui::Context, file: &mut Workspace, action: &mut Option<Actio
             });
             ui.separator();
             let Some(selected) = &mut file.selection else {
-                page_details(ui, file);
+                egui::ScrollArea::vertical().show(ui, |ui| page_details(ui, file));
                 return;
             };
             let id = (
                 file.page,
                 file.revision,
-                selected.kind as u8,
+                selected.title(),
                 selected.index,
+                selected.original.x.to_bits(),
+                selected.original.y.to_bits(),
             );
             egui::ScrollArea::vertical().id_salt(id).show(ui, |ui| {
                 ui.push_id(id, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(selected.title()).strong().size(17.));
-                        ui.label(hint(format!("#{}", selected.index + 1)));
+                        if !matches!(
+                            selected.item,
+                            Item::Fragment { .. }
+                                | Item::Text {
+                                    target: TextTarget::New,
+                                    ..
+                                }
+                        ) {
+                            ui.label(hint(format!("#{}", selected.index)));
+                        }
                     });
                     item_controls(ui, selected, action);
                     if selected.movable() {
                         geometry(ui, selected);
+                    }
+                    if matches!(
+                        selected.item,
+                        Item::Fragment {
+                            replaceable: false,
+                            ..
+                        }
+                    ) {
+                        return;
                     }
                     ui.add_space(6.);
                     ui.separator();
@@ -66,7 +111,7 @@ pub fn show(ctx: &egui::Context, file: &mut Workspace, action: &mut Option<Actio
                         ui.label(hint(
                             "Apply or reset these changes before selecting another object.",
                         ));
-                    } else if selected.movable()
+                    } else if selected.deletable()
                         && ui
                             .add(
                                 Button::new(RichText::new("Delete object").color(theme::RED))
@@ -98,11 +143,31 @@ fn page_details(ui: &mut Ui, file: &Workspace) {
     ui.label(hint(format!("PDF {}", doc.version())));
     ui.add_space(10.);
     ui.separator();
-    section(ui, "EDIT OBJECTS");
-    ui.label("Click text, an image, a path or an annotation to see its properties here.");
-    ui.label(hint(
-        "Drag an object on the page to move it. Select a form field to edit its value.",
-    ));
+    match file.tool {
+        Tool::Objects => {
+            section(ui, "EDIT OBJECTS");
+            ui.label(
+                "Click text, an image, a path or an annotation to inspect it. Drag to move it.",
+            );
+            ui.label(hint("Click a text run to edit its paragraph, or choose Select text to change just a few words."));
+        }
+        Tool::SelectText => {
+            section(ui, "SELECT TEXT");
+            ui.label(
+                "Drag a rectangle around the words you want. Include the center of each letter.",
+            );
+            ui.label(hint(
+                "Copy or highlight any selection. To replace words, select one continuous line.",
+            ));
+        }
+        Tool::AddText => {
+            section(ui, "ADD TEXT");
+            ui.label("Drag a rectangle on the page, then type your text here.");
+            ui.label(hint(
+                "New text wraps in the box. To change existing words, use Objects or Select text.",
+            ));
+        }
+    }
     ui.add_space(9.);
     Frame::new()
         .fill(theme::PALE)
@@ -117,10 +182,36 @@ fn page_details(ui: &mut Ui, file: &Workspace) {
 }
 
 fn item_controls(ui: &mut Ui, s: &mut Selection, action: &mut Option<Action>) {
+    let pending = s.changed();
     match &mut s.item {
+        Item::Fragment {
+            value,
+            quads,
+            replaceable,
+        } => {
+            section(ui, "SELECTED GLYPHS");
+            ui.label(hint(format!("{} glyphs", quads.len())));
+            if *replaceable {
+                ui.add(TextEdit::singleline(value).desired_width(f32::INFINITY));
+                ui.label(hint(
+                    "Edits keep the original font. Longer text may overlap the next word.",
+                ));
+            } else {
+                ui.label(value.as_str());
+                ui.label(hint("For replacement, select one continuous line of visible text. To rewrap a paragraph, use Objects."));
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Copy").clicked() {
+                    ui.ctx().copy_text(value.clone());
+                }
+                if ui.add_enabled(!pending, Button::new("Highlight")).clicked() {
+                    *action = Some(Action::Highlight);
+                }
+            });
+        }
         Item::Text {
             value,
-            resource,
+            target,
             mode,
             size,
             font,
@@ -128,26 +219,46 @@ fn item_controls(ui: &mut Ui, s: &mut Selection, action: &mut Option<Action>) {
         } => {
             section(ui, "TEXT");
             text_area(ui, value);
-            ui.label(hint(format!("Original: /{resource}")));
-            section(ui, "REPLACEMENT");
-            let modes = [
-                (Mode::Original, "Keep original font"),
-                (Mode::Styled, "Change style"),
-                (Mode::Fit, "Fit original width"),
-                (Mode::Wrap, "Wrap in box"),
-            ];
-            let was_wrap = *mode == Mode::Wrap;
-            ComboBox::from_id_salt("mode")
-                .width(ui.available_width())
-                .selected_text(modes[*mode as usize].1)
-                .show_ui(ui, |ui| {
-                    for (choice, label) in modes {
-                        ui.selectable_value(mode, choice, label);
+            match target {
+                TextTarget::Run(resource) => {
+                    ui.label(hint(format!("Original: /{resource}")));
+                    if ui
+                        .add_enabled(!pending, Button::new("Edit paragraph…"))
+                        .clicked()
+                    {
+                        *action = Some(Action::Paragraph);
                     }
-                });
-            if was_wrap && *mode != Mode::Wrap {
-                s.bounds.width = s.original.width;
-                s.bounds.height = s.original.height;
+                    section(ui, "REPLACEMENT");
+                    let modes = [
+                        (Mode::Original, "Keep original font"),
+                        (Mode::Styled, "Change style"),
+                        (Mode::Fit, "Fit original width"),
+                        (Mode::Wrap, "Wrap in box"),
+                    ];
+                    let was_wrap = *mode == Mode::Wrap;
+                    ComboBox::from_id_salt("mode")
+                        .width(ui.available_width())
+                        .selected_text(modes[*mode as usize].1)
+                        .show_ui(ui, |ui| {
+                            for (choice, label) in modes {
+                                ui.selectable_value(mode, choice, label);
+                            }
+                        });
+                    if was_wrap && *mode != Mode::Wrap {
+                        s.bounds.width = s.original.width;
+                        s.bounds.height = s.original.height;
+                    }
+                }
+                TextTarget::Block { end, .. } => {
+                    let count = *end - s.index;
+                    let runs = if count == 1 { "run" } else { "runs" };
+                    ui.label(hint(format!("Replaces {count} text {runs} in one style. Check the outlined area before applying.")));
+                    if value.contains('\n') && ui.button("Join lines").clicked() {
+                        *value = value.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+                    }
+                    section(ui, "PARAGRAPH STYLE");
+                }
+                TextTarget::New => section(ui, "TEXT STYLE"),
             }
             if *mode != Mode::Original {
                 ComboBox::from_id_salt("font")

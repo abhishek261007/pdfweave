@@ -1,6 +1,6 @@
 use crate::{
     canvas::Canvas,
-    edit::{Item, Workspace},
+    edit::{Item, Tool, Workspace},
     inspector,
     theme::{self, hint},
 };
@@ -45,6 +45,8 @@ pub enum Action {
     Reset,
     Clear,
     Delete,
+    Paragraph,
+    Highlight,
     ChooseImage,
 }
 
@@ -164,9 +166,9 @@ impl Studio {
             Action::Apply => file.apply()?,
             Action::Reset => file.reset()?,
             Action::Clear => file.selection = None,
-            Action::Delete if file.selection.as_ref().is_some_and(|s| s.movable()) => {
-                file.commit(true)?
-            }
+            Action::Delete => file.commit(true)?,
+            Action::Paragraph => file.paragraph()?,
+            Action::Highlight => file.highlight()?,
             Action::ChooseImage => {
                 if let Some(Item::Image { replacement, .. }) =
                     file.selection.as_mut().map(|s| &mut s.item)
@@ -313,7 +315,7 @@ impl Studio {
                     ui.separator();
                     ui.add_space(8.);
                     if ui
-                        .add_enabled(ready && file.page > 0, Button::new("←"))
+                        .add_enabled(ready && file.page > 0, Button::new("Prev"))
                         .on_hover_text("Previous page   PgUp")
                         .clicked()
                     {
@@ -332,7 +334,7 @@ impl Studio {
                     }
                     ui.label(hint(format!("of {}", file.pages)));
                     if ui
-                        .add_enabled(ready && page < file.pages, Button::new("→"))
+                        .add_enabled(ready && page < file.pages, Button::new("Next"))
                         .on_hover_text("Next page   PgDn")
                         .clicked()
                     {
@@ -400,7 +402,13 @@ impl Studio {
                         } else if !self.status.is_empty() {
                             &self.status
                         } else {
-                            "Click to inspect   /   Drag to move   /   Esc to deselect"
+                            match file.tool {
+                                Tool::Objects => {
+                                    "Click to inspect   /   Drag to move   /   Esc to deselect"
+                                }
+                                Tool::SelectText => "Drag a box around words   /   Esc to deselect",
+                                Tool::AddText => "Drag a new text box   /   Type in the inspector",
+                            }
                         };
                         ui.add(Label::new(hint(status)).truncate());
                     });

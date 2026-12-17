@@ -4,11 +4,19 @@ use pdfweave::{
 };
 use std::path::PathBuf;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tool {
+    Objects,
+    SelectText,
+    AddText,
+}
+
 pub struct Workspace {
     pub path: PathBuf,
     pub editor: Editor,
     pub pages: usize,
     pub page: usize,
+    pub tool: Tool,
     pub selection: Option<Selection>,
     pub revision: u64,
     // Signed distance from the last save. None means a branch discarded that state.
@@ -26,6 +34,7 @@ impl Workspace {
             editor: Editor::new(doc, 50),
             pages,
             page: 0,
+            tool: Tool::Objects,
             selection: None,
             revision: 0,
             since_save: Some(0),
@@ -57,14 +66,109 @@ impl Workspace {
         Ok(())
     }
 
+    pub fn select_box(&mut self, rect: Rect) -> Result<()> {
+        self.selection = match self.tool {
+            Tool::Objects => return Ok(()),
+            Tool::SelectText => {
+                self.editor
+                    .document()
+                    .text_selection(self.page, rect)?
+                    .map(|hit| Selection {
+                        kind: HitKind::Text,
+                        index: hit.runs.start,
+                        bounds: rect,
+                        original: rect,
+                        original_text: hit.text.clone(),
+                        item: Item::Fragment {
+                            value: hit.text,
+                            quads: hit.quads,
+                            replaceable: hit.replaceable,
+                        },
+                    })
+            }
+            Tool::AddText => Some(Selection::text_box(
+                0,
+                rect,
+                String::new(),
+                12.,
+                TextTarget::New,
+            )),
+        };
+        Ok(())
+    }
+
+    pub fn paragraph(&mut self) -> Result<()> {
+        let Some(s) = &self.selection else {
+            return Ok(());
+        };
+        let Item::Text {
+            target: TextTarget::Run(_),
+            ..
+        } = s.item
+        else {
+            return Ok(());
+        };
+        let block = self
+            .editor
+            .document()
+            .text_blocks(self.page)?
+            .into_iter()
+            .find(|b| b.runs.contains(&s.index))
+            .ok_or_else(|| {
+                Error::Unsupported("this text has no upright, editable paragraph".into())
+            })?;
+        // Use page-space em height, since Tf may be 1 with a scaled text matrix.
+        let size = s.original.height;
+        self.selection = Some(Selection::text_box(
+            block.runs.start,
+            block.bounds,
+            block.text,
+            size,
+            TextTarget::Block {
+                end: block.runs.end,
+                size,
+            },
+        ));
+        Ok(())
+    }
+
+    pub fn highlight(&mut self) -> Result<()> {
+        let Some(Selection {
+            item: Item::Fragment { .. },
+            bounds,
+            ..
+        }) = &self.selection
+        else {
+            return Ok(());
+        };
+        self.editor.edit("Highlight selection", |doc| {
+            if !doc.highlight_selection(self.page, *bounds, Color::YELLOW)? {
+                return Err(Error::Invalid("no text selected".into()));
+            }
+            Ok(())
+        })?;
+        self.selection = None;
+        self.edited();
+        Ok(())
+    }
+
     pub fn reset(&mut self) -> Result<()> {
-        if let Some(s) = &self.selection {
-            self.selection = Some(Selection::read(
-                self.editor.document(),
-                self.page,
-                s.kind,
-                s.index,
-            )?);
+        if let Some(s) = &mut self.selection {
+            match &mut s.item {
+                Item::Fragment { value, .. } => value.clone_from(&s.original_text),
+                Item::Text {
+                    target: TextTarget::New,
+                    ..
+                } => self.selection = None,
+                _ => {
+                    self.selection = Some(Selection::read(
+                        self.editor.document(),
+                        self.page,
+                        s.kind,
+                        s.index,
+                    )?)
+                }
+            }
         }
         Ok(())
     }
@@ -93,6 +197,9 @@ impl Workspace {
         let Some(s) = &self.selection else {
             return Ok(());
         };
+        if remove && !s.deletable() {
+            return Ok(());
+        }
         let action = if remove { "Delete" } else { "Edit" };
         let label = format!("{action} {}", s.title().to_lowercase());
         self.selection = self.editor.edit(label, |doc| {
@@ -101,14 +208,22 @@ impl Workspace {
                 return Ok(None);
             }
             s.write(doc, self.page)?;
-            if matches!(&s.item, Item::Text { value, mode, .. } if value.is_empty() || *mode == Mode::Wrap) {
+            if matches!(s.item, Item::Fragment { .. })
+                || matches!(&s.item, Item::Text { value, mode, .. } if value.is_empty() || *mode == Mode::Wrap) {
                 return Ok(None); // deletion and reflow can renumber runs
             }
             Selection::read(doc, self.page, s.kind, s.index).map(Some)
         })?;
+        if self.tool == Tool::AddText {
+            self.tool = Tool::Objects;
+        }
+        self.edited();
+        Ok(())
+    }
+
+    fn edited(&mut self) {
         self.since_save = self.since_save.filter(|&n| n >= 0).map(|n| n + 1);
         self.revision += 1;
-        Ok(())
     }
 }
 
@@ -120,14 +235,25 @@ pub enum Mode {
     Wrap,
 }
 
+pub enum TextTarget {
+    Run(String),
+    Block { end: usize, size: f64 },
+    New,
+}
+
 pub enum Item {
     Text {
         value: String,
-        resource: String,
+        target: TextTarget,
         mode: Mode,
         size: f64,
         font: Font,
         rgb: [u8; 3],
+    },
+    Fragment {
+        value: String,
+        quads: Vec<[f64; 8]>,
+        replaceable: bool,
     },
     Image {
         name: Vec<u8>,
@@ -164,6 +290,24 @@ pub struct Selection {
 }
 
 impl Selection {
+    fn text_box(index: usize, bounds: Rect, value: String, size: f64, target: TextTarget) -> Self {
+        Self {
+            kind: HitKind::Text,
+            index,
+            bounds,
+            original: bounds,
+            original_text: value.clone(),
+            item: Item::Text {
+                value,
+                target,
+                mode: Mode::Wrap,
+                size,
+                font: Font::Helvetica,
+                rgb: [0; 3],
+            },
+        }
+    }
+
     fn read(doc: &Document, page: usize, kind: HitKind, index: usize) -> Result<Self> {
         let missing = || Error::Invalid("selected object no longer exists".into());
         let (bounds, item) = match kind {
@@ -177,7 +321,7 @@ impl Selection {
                     g.bounds,
                     Item::Text {
                         value: g.run.text,
-                        resource: String::from_utf8_lossy(&g.run.font).into_owned(),
+                        target: TextTarget::Run(String::from_utf8_lossy(&g.run.font).into_owned()),
                         mode: Mode::Original,
                         size: g.run.font_size.abs(),
                         font: Font::Helvetica,
@@ -258,7 +402,16 @@ impl Selection {
 
     pub fn title(&self) -> &'static str {
         match self.item {
+            Item::Text {
+                target: TextTarget::New,
+                ..
+            } => "New text box",
+            Item::Text {
+                target: TextTarget::Block { .. },
+                ..
+            } => "Paragraph",
             Item::Text { .. } => "Text run",
+            Item::Fragment { .. } => "Selected text",
             Item::Image { .. } => "Image",
             Item::Form { .. } => "Form placement",
             Item::Path { .. } => "Vector path",
@@ -271,6 +424,7 @@ impl Selection {
         !matches!(
             self.item,
             Item::Widget { .. }
+                | Item::Fragment { .. }
                 | Item::Path {
                     editable: false,
                     ..
@@ -278,9 +432,52 @@ impl Selection {
         )
     }
 
+    pub fn deletable(&self) -> bool {
+        self.movable()
+            && !matches!(
+                self.item,
+                Item::Text {
+                    target: TextTarget::Block { .. } | TextTarget::New,
+                    ..
+                }
+            )
+    }
+
+    pub fn paragraph_selected(&self) -> bool {
+        matches!(
+            self.item,
+            Item::Text {
+                target: TextTarget::Block { .. },
+                ..
+            }
+        )
+    }
+
     pub fn changed(&self) -> bool {
+        if let Item::Text {
+            target: TextTarget::New,
+            value,
+            ..
+        } = &self.item
+        {
+            return !value.trim().is_empty();
+        }
         self.bounds != self.original
             || match &self.item {
+                Item::Fragment { value, .. } => *value != self.original_text,
+                Item::Text {
+                    value,
+                    target: TextTarget::Block { size: original, .. },
+                    size,
+                    font,
+                    rgb,
+                    ..
+                } => {
+                    *value != self.original_text
+                        || size != original
+                        || *font != Font::Helvetica
+                        || *rgb != [0; 3]
+                }
                 Item::Text { value, mode, .. } => {
                     *value != self.original_text || *mode != Mode::Original
                 }
@@ -306,18 +503,31 @@ impl Selection {
         let (old, new) = (self.original, self.bounds);
         let (dx, dy) = (new.x - old.x, new.y - old.y);
         match &self.item {
+            Item::Fragment { value, .. } => {
+                if !doc.replace_selected_text(page, old, value)? {
+                    return Err(Error::Invalid("no text selected".into()));
+                }
+            }
             Item::Text {
                 value,
+                target,
                 mode,
                 size,
                 font,
                 rgb,
-                ..
             } => {
                 let style = TextStyle::new(*font, *size).with_color(color(*rgb));
                 if *mode == Mode::Wrap {
                     let options = TextBoxStyle::new(style).shrink_to_fit(size.min(6.));
-                    doc.reflow_text(page, i..i + 1, value, new, options)?;
+                    match target {
+                        TextTarget::New => doc.draw_text_box(page, value, new, options)?,
+                        TextTarget::Block { end, .. } => {
+                            doc.reflow_text(page, i..*end, value, new, options)?
+                        }
+                        TextTarget::Run(_) => {
+                            doc.reflow_text(page, i..i + 1, value, new, options)?
+                        }
+                    };
                     return Ok(());
                 }
                 if value.contains(['\r', '\n']) {
@@ -439,4 +649,93 @@ fn widget_field(doc: &Document, page: usize, index: usize) -> Result<Option<Form
                 FieldKind::Text | FieldKind::Choice | FieldKind::Checkbox | FieldKind::Radio
             )
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Result<Workspace> {
+        let mut doc = Document::new();
+        doc.add_page(400., 500.)?;
+        doc.draw_text(0, "Old first line", 50., 340., 12.)?;
+        doc.draw_text(0, "Old next line", 50., 325., 12.)?;
+        doc.draw_text(0, "Other column", 240., 340., 12.)?;
+        Workspace::new("proof.pdf".into(), Document::from_bytes(&doc.to_bytes()?)?)
+    }
+
+    #[test]
+    fn paragraph_edit_is_atomic_and_leaves_the_other_column_in_place() -> Result<()> {
+        let mut file = sample()?;
+        let before = file.editor.document().text_runs(0)?;
+        file.pick((53., 327.))?;
+        file.paragraph()?;
+        assert!(!file.dirty());
+        let sel = file.selection.as_mut().unwrap();
+        let Item::Text { value, .. } = &mut sel.item else {
+            panic!()
+        };
+        assert_eq!(value, "Old first line\nOld next line");
+        *value = "Updated text".into();
+        sel.bounds.width = 0.01;
+        assert!(file.apply().is_err());
+        assert!(file.pending());
+        assert_eq!(file.editor.document().text_runs(0)?, before);
+        assert!(file.editor.undo_label().is_none());
+        file.selection.as_mut().unwrap().bounds.width = 100.;
+        file.apply()?;
+        let doc = file.editor.document();
+        let saved = Document::from_bytes(&doc.to_bytes()?)?;
+        let after = saved.text_runs(0)?;
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0].text, "Other column");
+        assert_eq!((after[0].x, after[0].y), (before[2].x, before[2].y));
+        assert_eq!(after[1].text, "Updated text");
+        file.history(false);
+        assert_eq!(file.editor.document().text_runs(0)?, before);
+        assert!(!file.dirty());
+        Ok(())
+    }
+
+    #[test]
+    fn multiline_highlight_and_add_text_are_independent_undo_steps() -> Result<()> {
+        let mut file = sample()?;
+        file.tool = Tool::SelectText;
+        file.select_box(Rect::new(40., 320., 100., 40.))?;
+        assert!(matches!(
+            file.selection.as_ref().map(|s| &s.item),
+            Some(Item::Fragment {
+                replaceable: false,
+                ..
+            })
+        ));
+        let original = file.editor.document().page_content(0)?;
+        file.highlight()?;
+        assert_eq!(file.editor.document().page_content(0)?, original);
+        assert_eq!(
+            file.editor.document().annotations(0)?[0].subtype,
+            "Highlight"
+        );
+        file.tool = Tool::AddText;
+        file.select_box(Rect::new(40., 130., 100., 40.))?;
+        file.commit(true)?;
+        assert_eq!(file.editor.document().page_content(0)?, original);
+        let Item::Text { value, .. } = &mut file.selection.as_mut().unwrap().item else {
+            panic!()
+        };
+        *value = "Approved".into();
+        file.apply()?;
+        let saved = Document::from_bytes(&file.editor.document().to_bytes()?)?;
+        assert_eq!(saved.find_text(0, "Approved")?.len(), 1);
+        assert_eq!(saved.annotations(0)?.len(), 1);
+        file.history(false);
+        assert_eq!(file.editor.document().page_content(0)?, original);
+        assert_eq!(file.editor.document().annotations(0)?.len(), 1);
+        file.history(false);
+        assert!(!file.dirty());
+        assert!(file.editor.document().annotations(0)?.is_empty());
+        file.history(true);
+        assert_eq!(file.editor.document().annotations(0)?.len(), 1);
+        Ok(())
+    }
 }

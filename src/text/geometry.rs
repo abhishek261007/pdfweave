@@ -123,6 +123,19 @@ pub(crate) fn glyph_runs_for(
         .collect()
 }
 
+/// A nonempty box selection, in content order. Refresh it after an edit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextSelection {
+    pub text: String,
+    /// One markup-order quad per selected PDF character code, including spaces.
+    pub quads: Vec<[f64; 8]>,
+    /// Enclosing run range. A box can omit glyphs or entire runs within it.
+    pub runs: std::ops::Range<usize>,
+    /// Whether the selection is contiguous, single-line and visible. The
+    /// original font must also be able to encode the proposed replacement.
+    pub replaceable: bool,
+}
+
 struct Fragment {
     run: usize,
     start: usize,
@@ -137,6 +150,29 @@ struct Selection {
 }
 
 impl PageText {
+    fn check_replacement(&self, selected: &Selection) -> Result<()> {
+        if selected.text.contains(['\r', '\n'])
+            || selected.fragments.windows(2).any(|pair| {
+                let (a, b) = (&pair[0], &pair[1]);
+                b.run != a.run + 1 || a.end != self.spans[a.run].run.text.len() || b.start != 0
+            })
+        {
+            return Err(Error::Unsupported(
+                "select a single contiguous line or reflow whole runs".into(),
+            ));
+        }
+        if selected
+            .fragments
+            .iter()
+            .any(|s| self.spans[s.run].run.render_mode >= 3 || s.start == s.end)
+        {
+            return Err(Error::Unsupported(
+                "invisible, clipping or unmapped text selection".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn selection(&self, rect: Rect) -> Result<Selection> {
         let right = rect.x + rect.width;
         let top = rect.y + rect.height;
@@ -210,6 +246,22 @@ impl Document {
         Ok(PageText::read(self, page)?.selection(rect)?.text)
     }
 
+    /// Like [`Self::select_text`], with the exact glyphs for drawing an overlay.
+    /// Returns `None` when the rectangle contains no glyph centers.
+    pub fn text_selection(&self, page: usize, rect: Rect) -> Result<Option<TextSelection>> {
+        let layout = PageText::read(self, page)?;
+        let selected = layout.selection(rect)?;
+        let Some(first) = selected.fragments.first() else {
+            return Ok(None);
+        };
+        Ok(Some(TextSelection {
+            runs: first.run..selected.fragments.last().unwrap().run + 1,
+            replaceable: layout.check_replacement(&selected).is_ok(),
+            text: selected.text,
+            quads: selected.quads,
+        }))
+    }
+
     /// Replace one contiguous, single-line selection in its first run's font.
     /// Identical text elsewhere is untouched. Returns false for an empty selection.
     /// As in [`Self::replace_text`], following glyphs keep their original positions.
@@ -219,24 +271,10 @@ impl Document {
         let Some(first) = selected.fragments.first() else {
             return Ok(false);
         };
-        if selected.text.contains(['\r', '\n'])
-            || text.contains(['\r', '\n'])
-            || selected.fragments.windows(2).any(|pair| {
-                let (a, b) = (&pair[0], &pair[1]);
-                b.run != a.run + 1 || a.end != layout.spans[a.run].run.text.len() || b.start != 0
-            })
-        {
+        layout.check_replacement(&selected)?;
+        if text.contains(['\r', '\n']) {
             return Err(Error::Unsupported(
                 "select a single contiguous line or reflow whole runs".into(),
-            ));
-        }
-        if selected
-            .fragments
-            .iter()
-            .any(|s| layout.spans[s.run].run.render_mode >= 3 || s.start == s.end)
-        {
-            return Err(Error::Unsupported(
-                "invisible, clipping or unmapped text selection".into(),
             ));
         }
         if selected.text != text {
@@ -367,6 +405,11 @@ mod tests {
         let mut doc = page(b"BT /F 10 Tf 10 100 Td (abc def a) Tj [(b) -20 (c!)] TJ ET")?;
         let rect = Rect::new(58., 98., 18., 10.);
         assert_eq!(doc.select_text(0, rect)?, "abc");
+        let selected = doc.text_selection(0, rect)?.unwrap();
+        assert!(selected.replaceable);
+        assert_eq!(selected.runs, 0..2);
+        assert_eq!(selected.quads.len(), 3);
+        assert_eq!(selected.text, "abc");
         let bang = doc.glyph_runs(0)?[1].glyphs[2].matrix;
         assert!(doc.replace_selected_text(0, rect, "X")?);
         let mut doc = Document::from_bytes(&doc.to_bytes()?)?;
@@ -385,6 +428,11 @@ mod tests {
         let mut doc =
             page(b"BT /F 10 Tf 10 100 Td (AB) Tj 100 0 Td (Keep) Tj -88 0 Td (CD) Tj ET")?;
         let before = doc.to_bytes()?;
+        let selected = doc
+            .text_selection(0, Rect::new(10., 98., 24., 10.))?
+            .unwrap();
+        assert!(!selected.replaceable);
+        assert_eq!(selected.quads.len(), 4);
         assert!(
             doc.replace_selected_text(0, Rect::new(10., 98., 24., 10.), "bad")
                 .is_err()
