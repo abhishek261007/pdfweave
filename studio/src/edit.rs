@@ -1,0 +1,435 @@
+use pdfweave::{
+    Color, Document, Editor, Error, FieldKind, Font, FormField, HitKind, Rect, Result,
+    TextBoxStyle, TextStyle,
+};
+use std::path::PathBuf;
+
+pub struct Workspace {
+    pub path: PathBuf,
+    pub editor: Editor,
+    pub pages: usize,
+    pub page: usize,
+    pub selection: Option<Selection>,
+    pub revision: u64,
+    // Signed distance from the last save. None means a branch discarded that state.
+    since_save: Option<i64>,
+}
+
+impl Workspace {
+    pub fn new(path: PathBuf, doc: Document) -> Result<Self> {
+        let pages = doc.page_count()?;
+        if pages == 0 {
+            return Err(Error::Invalid("the document has no pages".into()));
+        }
+        Ok(Self {
+            path,
+            editor: Editor::new(doc, 50),
+            pages,
+            page: 0,
+            selection: None,
+            revision: 0,
+            since_save: Some(0),
+        })
+    }
+
+    pub fn pending(&self) -> bool {
+        self.selection.as_ref().is_some_and(Selection::changed)
+    }
+
+    pub fn dirty(&self) -> bool {
+        self.since_save != Some(0) || self.pending()
+    }
+
+    pub fn save(&mut self, path: PathBuf) -> Result<()> {
+        self.apply()?;
+        self.editor.document().save(&path)?;
+        self.path = path;
+        self.since_save = Some(0);
+        Ok(())
+    }
+
+    pub fn pick(&mut self, (x, y): (f64, f64)) -> Result<()> {
+        let doc = self.editor.document();
+        self.selection = doc
+            .hit_test(self.page, x, y)?
+            .map(|hit| Selection::read(doc, self.page, hit.kind, hit.index))
+            .transpose()?;
+        Ok(())
+    }
+
+    pub fn reset(&mut self) -> Result<()> {
+        if let Some(s) = &self.selection {
+            self.selection = Some(Selection::read(
+                self.editor.document(),
+                self.page,
+                s.kind,
+                s.index,
+            )?);
+        }
+        Ok(())
+    }
+
+    pub fn history(&mut self, redo: bool) {
+        let changed = if redo {
+            self.editor.redo()
+        } else {
+            self.editor.undo()
+        };
+        if changed {
+            self.selection = None;
+            self.revision += 1;
+            self.since_save = self.since_save.map(|n| if redo { n + 1 } else { n - 1 });
+        }
+    }
+
+    pub fn apply(&mut self) -> Result<()> {
+        if self.pending() {
+            self.commit(false)?;
+        }
+        Ok(())
+    }
+
+    pub fn commit(&mut self, remove: bool) -> Result<()> {
+        let Some(s) = &self.selection else {
+            return Ok(());
+        };
+        let action = if remove { "Delete" } else { "Edit" };
+        let label = format!("{action} {}", s.title().to_lowercase());
+        self.selection = self.editor.edit(label, |doc| {
+            if remove {
+                s.delete(doc, self.page)?;
+                return Ok(None);
+            }
+            s.write(doc, self.page)?;
+            if matches!(&s.item, Item::Text { value, mode, .. } if value.is_empty() || *mode == Mode::Wrap) {
+                return Ok(None); // deletion and reflow can renumber runs
+            }
+            Selection::read(doc, self.page, s.kind, s.index).map(Some)
+        })?;
+        self.since_save = self.since_save.filter(|&n| n >= 0).map(|n| n + 1);
+        self.revision += 1;
+        Ok(())
+    }
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+pub enum Mode {
+    Original,
+    Styled,
+    Fit,
+    Wrap,
+}
+
+pub enum Item {
+    Text {
+        value: String,
+        resource: String,
+        mode: Mode,
+        size: f64,
+        font: Font,
+        rgb: [u8; 3],
+    },
+    Image {
+        name: Vec<u8>,
+        uses: usize,
+        replacement: Option<PathBuf>,
+    },
+    Form {
+        name: String,
+        find: String,
+        replace: String,
+    },
+    Path {
+        editable: bool,
+        recolor: bool,
+        rgb: [u8; 3],
+    },
+    Annotation {
+        subtype: String,
+        contents: String,
+    },
+    Widget {
+        field: Option<FormField>,
+        value: String,
+    },
+}
+
+pub struct Selection {
+    pub kind: HitKind,
+    pub index: usize,
+    pub item: Item,
+    pub bounds: Rect,
+    pub original: Rect,
+    original_text: String,
+}
+
+impl Selection {
+    fn read(doc: &Document, page: usize, kind: HitKind, index: usize) -> Result<Self> {
+        let missing = || Error::Invalid("selected object no longer exists".into());
+        let (bounds, item) = match kind {
+            HitKind::Text => {
+                let g = doc
+                    .glyph_runs(page)?
+                    .into_iter()
+                    .nth(index)
+                    .ok_or_else(missing)?;
+                (
+                    g.bounds,
+                    Item::Text {
+                        value: g.run.text,
+                        resource: String::from_utf8_lossy(&g.run.font).into_owned(),
+                        mode: Mode::Original,
+                        size: g.run.font_size.abs(),
+                        font: Font::Helvetica,
+                        rgb: [0; 3],
+                    },
+                )
+            }
+            HitKind::Image | HitKind::Form => {
+                let placements = doc.placements(page)?;
+                let p = placements.get(index).ok_or_else(missing)?;
+                let item = if kind == HitKind::Image {
+                    Item::Image {
+                        name: p.name.clone(),
+                        uses: placements.iter().filter(|q| q.name == p.name).count(),
+                        replacement: None,
+                    }
+                } else {
+                    Item::Form {
+                        name: String::from_utf8_lossy(&p.name).into_owned(),
+                        find: String::new(),
+                        replace: String::new(),
+                    }
+                };
+                (p.bounds, item)
+            }
+            HitKind::Path => {
+                let path = doc
+                    .vector_paths(page)?
+                    .into_iter()
+                    .find(|p| p.index == index)
+                    .ok_or_else(missing)?;
+                (
+                    path.bounds,
+                    Item::Path {
+                        editable: path.editable,
+                        recolor: false,
+                        rgb: [0, 125, 116],
+                    },
+                )
+            }
+            HitKind::Annotation => {
+                // Null entries in /Annots are skipped without renumbering.
+                let a = doc
+                    .annotations(page)?
+                    .into_iter()
+                    .find(|a| a.index == index)
+                    .ok_or_else(missing)?;
+                let item = if a.subtype == "Widget" {
+                    let field = widget_field(doc, page, index)?;
+                    let value = field
+                        .as_ref()
+                        .and_then(|f| f.value.clone())
+                        .unwrap_or_default();
+                    Item::Widget { field, value }
+                } else {
+                    Item::Annotation {
+                        subtype: a.subtype,
+                        contents: a.contents.unwrap_or_default(),
+                    }
+                };
+                (a.bounds, item)
+            }
+        };
+        let original_text = match &item {
+            Item::Text { value, .. } | Item::Widget { value, .. } => value.clone(),
+            Item::Annotation { contents, .. } => contents.clone(),
+            _ => String::new(),
+        };
+        Ok(Self {
+            kind,
+            index,
+            item,
+            bounds,
+            original: bounds,
+            original_text,
+        })
+    }
+
+    pub fn title(&self) -> &'static str {
+        match self.item {
+            Item::Text { .. } => "Text run",
+            Item::Image { .. } => "Image",
+            Item::Form { .. } => "Form placement",
+            Item::Path { .. } => "Vector path",
+            Item::Annotation { .. } => "Annotation",
+            Item::Widget { .. } => "Form field",
+        }
+    }
+
+    pub fn movable(&self) -> bool {
+        !matches!(self.item, Item::Widget { .. } | Item::Path { editable: false, .. })
+    }
+
+    pub fn changed(&self) -> bool {
+        self.bounds != self.original
+            || match &self.item {
+                Item::Text { value, mode, .. } => {
+                    *value != self.original_text || *mode != Mode::Original
+                }
+                Item::Image { replacement, .. } => replacement.is_some(),
+                Item::Form { find, replace, .. } => !find.is_empty() || !replace.is_empty(),
+                Item::Path { recolor, .. } => *recolor,
+                Item::Annotation { contents, .. } => *contents != self.original_text,
+                Item::Widget { value, .. } => *value != self.original_text,
+            }
+    }
+
+    fn delete(&self, doc: &mut Document, page: usize) -> Result<()> {
+        match self.kind {
+            HitKind::Text => doc.replace_text_run(page, self.index, ""),
+            HitKind::Image | HitKind::Form => doc.delete_placement(page, self.index),
+            HitKind::Path => doc.delete_path(page, self.index),
+            HitKind::Annotation => doc.remove_annotation(page, self.index),
+        }
+    }
+
+    fn write(&self, doc: &mut Document, page: usize) -> Result<()> {
+        let i = self.index;
+        let (old, new) = (self.original, self.bounds);
+        let (dx, dy) = (new.x - old.x, new.y - old.y);
+        match &self.item {
+            Item::Text {
+                value,
+                mode,
+                size,
+                font,
+                rgb,
+                ..
+            } => {
+                let style = TextStyle::new(*font, *size).with_color(color(*rgb));
+                if *mode == Mode::Wrap {
+                    let options = TextBoxStyle::new(style).shrink_to_fit(size.min(6.));
+                    doc.reflow_text(page, i..i + 1, value, new, options)?;
+                    return Ok(());
+                }
+                if value.contains(['\r', '\n']) {
+                    return Err(Error::Invalid(
+                        "choose Wrap in box for multiple lines".into(),
+                    ));
+                }
+                if old != new {
+                    doc.move_text_run(page, i, dx, dy)?;
+                }
+                match mode {
+                    Mode::Original if *value != self.original_text => {
+                        doc.replace_text_run(page, i, value)?
+                    }
+                    Mode::Styled => doc.replace_text_run_styled(page, i, value, style)?,
+                    Mode::Fit => doc.replace_text_run_fitted(page, i, value, style)?,
+                    _ => (),
+                }
+            }
+            Item::Image {
+                name, replacement, ..
+            } => {
+                if old != new {
+                    doc.set_placement_bounds(page, i, new)?;
+                }
+                if let Some(path) = replacement {
+                    if std::fs::metadata(path)?.len() > 64 << 20 {
+                        return Err(Error::Limit("image file exceeds 64 MiB"));
+                    }
+                    doc.replace_image(page, name, &std::fs::read(path)?)?;
+                }
+            }
+            Item::Form { find, replace, .. } => {
+                if old != new {
+                    doc.set_placement_bounds(page, i, new)?;
+                }
+                if (!find.is_empty() || !replace.is_empty())
+                    && (find == replace || doc.replace_form_text(page, i, find, replace)? == 0)
+                {
+                    return Err(Error::Invalid(
+                        "no matching text to change in this form".into(),
+                    ));
+                }
+            }
+            Item::Path { recolor, rgb, .. } => {
+                if old != new {
+                    let sx = if old.width > 0. {
+                        new.width / old.width
+                    } else {
+                        1.
+                    };
+                    let sy = if old.height > 0. {
+                        new.height / old.height
+                    } else {
+                        1.
+                    };
+                    doc.transform_path(
+                        page,
+                        i,
+                        [sx, 0., 0., sy, new.x - sx * old.x, new.y - sy * old.y],
+                    )?;
+                }
+                if *recolor {
+                    doc.recolor_path(page, i, color(*rgb))?;
+                }
+            }
+            Item::Annotation { contents, .. } => {
+                if old != new {
+                    doc.set_annotation_bounds(page, i, new)?;
+                }
+                if *contents != self.original_text {
+                    doc.set_annotation_contents(page, i, contents)?;
+                }
+            }
+            Item::Widget {
+                field: Some(field),
+                value,
+            } => doc.set_field_value(&field.name, value)?,
+            Item::Widget { field: None, .. } => {
+                return Err(Error::Unsupported("unnamed widget".into()));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn color([r, g, b]: [u8; 3]) -> Color {
+    Color::rgb8(r, g, b)
+}
+
+// A widget can be a terminal field itself, or inherit a name from its parents.
+fn widget_field(doc: &Document, page: usize, index: usize) -> Result<Option<FormField>> {
+    let Some(entries) = doc.page_dict(page)?.get("Annots") else {
+        return Ok(None);
+    };
+    let mut entry = doc.resolve(entries)?.as_array().and_then(|a| a.get(index));
+    let mut names = Vec::new();
+    for _ in 0..64 {
+        let Some(object) = entry else { break };
+        let Some(dict) = doc.resolve(object)?.as_dict() else {
+            return Ok(None);
+        };
+        if let Some(t) = dict.get("T")
+            && let Some(name) = doc.resolve(t)?.as_text()
+        {
+            names.push(name);
+        }
+        entry = dict.get("Parent");
+    }
+    if names.is_empty() || entry.is_some() {
+        return Ok(None);
+    }
+    names.reverse();
+    let name = names.join(".");
+    Ok(doc.form_fields()?.into_iter().find(|f| {
+        f.name == name
+            && matches!(
+                f.kind,
+                FieldKind::Text | FieldKind::Choice | FieldKind::Checkbox | FieldKind::Radio
+            )
+    }))
+}

@@ -1,5 +1,5 @@
 use crate::graphics::Rect;
-use crate::{Dict, Document, Error, Object, Operation, Result, Stream};
+use crate::{Dict, Document, Error, Object, Operation, Result, Stream, viewport::Matrix};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlacementKind {
@@ -19,7 +19,10 @@ pub struct Placement {
     pub ctm: [f64; 6],
     /// Unclipped, axis-aligned bounds in unrotated page coordinates.
     pub bounds: Rect,
-    operation_index: usize,
+    // Maps a unit square onto the actual image or transformed form box.
+    footprint: Matrix,
+    /// The `Do` instruction in the page's original content order.
+    pub operation_index: usize,
 }
 
 const IDENTITY: [f64; 6] = [1., 0., 0., 1., 0., 0.];
@@ -72,10 +75,21 @@ fn bounds(matrix: [f64; 6], [x0, y0, x1, y1]: [f64; 4]) -> Result<Rect> {
     Ok(Rect::new(x, y, width, height))
 }
 
-fn geometry(doc: &Document, dict: &Dict, ctm: [f64; 6]) -> Result<Option<(PlacementKind, Rect)>> {
+impl Placement {
+    /// Test the actual transformed footprint, excluding the corners of its
+    /// axis-aligned enclosure after rotation or shear.
+    pub fn contains(&self,x:f64,y:f64)->bool {
+        self.footprint.inverse().is_some_and(|inv|{
+            let (u,v)=inv.point(x,y);
+            (0.0..=1.).contains(&u) && (0.0..=1.).contains(&v)
+        })
+    }
+}
+
+fn geometry(doc: &Document, dict: &Dict, ctm: [f64; 6]) -> Result<Option<(PlacementKind, Rect, Matrix)>> {
     let entry = |key: &str| dict.get(key).map(|obj| doc.resolve(obj)).transpose();
     match entry("Subtype")?.and_then(Object::as_name) {
-        Some(b"Image") => Ok(Some((PlacementKind::Image, bounds(ctm, [0., 0., 1., 1.])?))),
+        Some(b"Image") => Ok(Some((PlacementKind::Image, bounds(ctm, [0., 0., 1., 1.])?,Matrix(ctm)))),
         Some(b"Form") => {
             let bbox = entry("BBox")?
                 .and_then(Object::as_array)
@@ -88,10 +102,10 @@ fn geometry(doc: &Document, dict: &Dict, ctm: [f64; 6]) -> Result<Option<(Placem
                         .ok_or_else(|| Error::Invalid("invalid form /Matrix".into()))?,
                 )?,
             };
-            Ok(Some((
-                PlacementKind::Form,
-                bounds(compose(ctm, matrix), numbers(doc, bbox)?)?,
-            )))
+            let [x,y,r,t]=numbers(doc,bbox)?;
+            let transform=Matrix(compose(ctm,matrix));
+            Ok(Some((PlacementKind::Form,bounds(transform.0,[x,y,r,t])?,
+                transform.concat(Matrix([r-x,0.,0.,t-y,x,y])))))
         }
         _ => Ok(None),
     }
@@ -103,7 +117,7 @@ impl Document {
         self.placements_in(page, &self.operations(page)?)
     }
 
-    fn placements_in(&self, page: usize, ops: &[Operation]) -> Result<Vec<Placement>> {
+    pub(crate) fn placements_in(&self, page: usize, ops: &[Operation]) -> Result<Vec<Placement>> {
         let resources = self.page_resources(page)?;
         let objects = resources
             .get("XObject")
@@ -136,13 +150,14 @@ impl Document {
                         .resolve(object)?
                         .as_dict()
                         .ok_or_else(|| Error::Invalid("invalid XObject".into()))?;
-                    if let Some((kind, bounds)) = geometry(self, dict, ctm)? {
+                    if let Some((kind, bounds, footprint)) = geometry(self, dict, ctm)? {
                         placements.push(Placement {
                             occurrence: placements.len(),
                             name: name.clone(),
                             kind,
                             ctm,
                             bounds,
+                            footprint,
                             operation_index,
                         });
                     }

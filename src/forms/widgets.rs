@@ -291,7 +291,7 @@ fn normal_appearance(doc: &Document, widget: &Dict) -> Result<(ObjId, [f64; 6])>
     ))
 }
 
-fn appearance_matrix(doc: &Document, widget: &Dict, form: &Dict) -> Result<[f64; 6]> {
+pub(crate) fn appearance_matrix(doc: &Document, widget: &Dict, form: &Dict) -> Result<[f64; 6]> {
     let [left, bottom, right, top] = coordinates(doc, widget, "Rect")?;
     let [x0, y0, x1, y1] = coordinates(doc, form, "BBox")?;
     let [a, b, c, d, e, f] = match entry(doc, form, "Matrix")? {

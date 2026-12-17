@@ -1,13 +1,15 @@
 [package]
 name = "pdfweave"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "A native Rust PDF parser and object-level editing toolkit"
 license = "MIT"
 
 [dependencies]
 flate2 = "1.1"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 png = "0.18"
+tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "simd"] }
 ttf-parser = "0.25"
 
 [profile.release]

@@ -374,7 +374,7 @@ fn raster(
     Ok((channels, data))
 }
 
-fn encode_png(size: (u32, u32), color: ColorType, data: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn encode_png(size: (u32, u32), color: ColorType, data: &[u8]) -> Result<Vec<u8>> {
     let err = |e| Error::Invalid(format!("encoding PNG: {e}"));
     let mut output = Vec::new();
     let mut encoder = png::Encoder::new(&mut output, size.0, size.1);

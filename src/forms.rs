@@ -5,6 +5,7 @@ use crate::{
 use std::collections::HashSet;
 
 mod widgets;
+pub(crate) use widgets::appearance_matrix;
 
 /// The effective field type, including button subtypes selected by `/Ff`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,7 +102,7 @@ impl Document {
     }
 }
 
-fn entry<'a>(doc: &'a Document, dict: &'a Dict, key: &str) -> Result<Option<&'a Object>> {
+pub(crate) fn entry<'a>(doc: &'a Document, dict: &'a Dict, key: &str) -> Result<Option<&'a Object>> {
     Ok(dict
         .get(key)
         .map(|o| doc.resolve(o))
@@ -797,7 +798,7 @@ impl Document {
     }
 }
 
-fn coordinates<const N: usize>(doc: &Document, dict: &Dict, key: &str) -> Result<[f64; N]> {
+pub(crate) fn coordinates<const N: usize>(doc: &Document, dict: &Dict, key: &str) -> Result<[f64; N]> {
     let invalid = || Error::Invalid(format!("invalid appearance /{key}"));
     let values = entry(doc, dict, key)?
         .and_then(Object::as_array)

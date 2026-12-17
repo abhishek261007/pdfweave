@@ -12,6 +12,9 @@ Inspect or export:
   objects IN PAGE           images IN PAGE            annotations IN PAGE
   get-image IN PAGE NAME OUT                          get-file IN NAME OUT
   form-text IN PAGE OCCURRENCE
+  render IN PAGE OUT.png [DPI]                        blocks IN PAGE
+  hit IN PAGE X Y           hit-pixel IN PAGE X Y DPI
+  select IN PAGE X Y W H    paths IN PAGE
 
 Create or edit:
   create OUT TEXT
@@ -21,10 +24,12 @@ Create or edit:
 Text:
   replace PAGE FIND NEW     replace-all FIND NEW      highlight PAGE FIND
   replace-one PAGE INDEX FIND NEW                     replace-run PAGE RUN TEXT
+  replace-selection PAGE X Y W H TEXT                 highlight-selection PAGE X Y W H
   move-run PAGE RUN DX DY   restyle PAGE RUN SIZE TEXT [FONT.ttf]
   fit-run PAGE RUN SIZE TEXT [FONT.ttf]
   add-text PAGE X Y SIZE TEXT [FONT.ttf]
   text-box PAGE X Y W H SIZE TEXT [FONT.ttf]
+  reflow PAGE FIRST END X Y W H SIZE TEXT [FONT.ttf]
   replace-form PAGE OCCURRENCE FIND NEW
 Pages and objects:
   rotate PAGE DEGREES       crop PAGE X Y W H         extract PAGES
@@ -32,6 +37,8 @@ Pages and objects:
   merge OTHER...            stamp PAGE SOURCE X Y W H OPACITY [background]
   position PAGE OCCURRENCE X Y W H                    delete-object PAGE OCCURRENCE
   add-image PAGE X Y W H FILE                         replace-image PAGE NAME FILE
+  move-path PAGE INDEX DX DY                          delete-path PAGE INDEX
+  color-path PAGE INDEX RED GREEN BLUE
 Forms, notes and files:
   add-field PAGE NAME X Y W H VALUE                   fill NAME VALUE
   add-checkbox PAGE NAME X Y W H true|false           flatten
@@ -41,7 +48,9 @@ Forms, notes and files:
   rewrite
 
 Pages start at 1; lists use commas (3,1,4). Other indices start at 0.
+Reflow END is exclusive. Colors use 0..255. Render defaults to 144 DPI.
 Positions are unrotated page coordinates, normally from the bottom left.
+hit-pixel uses top-left pixels at the supplied render DPI.
 --incremental retains the original bytes and all earlier revisions.";
 
 fn number<T: FromStr>(s: &str) -> Result<T> {
@@ -89,6 +98,12 @@ fn apply(doc: &mut Document, cmd: &str, args: &[String], incremental: bool) -> R
             doc.replace_text_occurrence(page(p)?, find, new, number(i)?)?,
         ))?,
         ("replace-run", [p, i, text]) => doc.replace_text_run(page(p)?, number(i)?, text)?,
+        ("replace-selection", [p, x, y, w, h, text]) => require_matches(usize::from(
+            doc.replace_selected_text(page(p)?, rect(x, y, w, h)?, text)?,
+        ))?,
+        ("highlight-selection", [p, x, y, w, h]) => require_matches(usize::from(
+            doc.highlight_selection(page(p)?, rect(x, y, w, h)?, Color::YELLOW)?,
+        ))?,
         ("move-run", [p, i, dx, dy]) => {
             doc.move_text_run(page(p)?, number(i)?, number(dx)?, number(dy)?)?
         }
@@ -114,6 +129,27 @@ fn apply(doc: &mut Document, cmd: &str, args: &[String], incremental: bool) -> R
             let style = text_style(doc, size, text, files)?;
             doc.draw_text_box(page(p)?, text, rect(x, y, w, h)?, TextBoxStyle::new(style))?;
         }
+        ("reflow", [p, first, end, x, y, w, h, size, text, files @ ..]) => {
+            let style = text_style(doc, size, text, files)?;
+            doc.reflow_text(
+                page(p)?,
+                number(first)?..number(end)?,
+                text,
+                rect(x, y, w, h)?,
+                TextBoxStyle::new(style),
+            )?;
+        }
+        ("move-path", [p, i, dx, dy]) => doc.transform_path(
+            page(p)?,
+            number(i)?,
+            [1., 0., 0., 1., number(dx)?, number(dy)?],
+        )?,
+        ("color-path", [p, i, r, g, b]) => doc.recolor_path(
+            page(p)?,
+            number(i)?,
+            Color::rgb8(number(r)?, number(g)?, number(b)?),
+        )?,
+        ("delete-path", [p, i]) => doc.delete_path(page(p)?, number(i)?)?,
         ("position", [p, i, x, y, w, h]) => {
             doc.set_placement_bounds(page(p)?, number(i)?, rect(x, y, w, h)?)?
         }
@@ -233,6 +269,73 @@ fn run() -> Result<()> {
         }
         ("text", [p]) => {
             println!("{}", doc.extract_text(page(p)?)?);
+            return Ok(());
+        }
+        ("render", [p, out, options @ ..]) => {
+            let dpi = match options {
+                [] => 144.,
+                [dpi] => number(dpi)?,
+                _ => return Err(usage()),
+            };
+            let rendered = doc.render_page(page(p)?, dpi)?;
+            rendered.save_png(out)?;
+            for message in rendered.warnings {
+                eprintln!("preview: {message}");
+            }
+            println!(
+                "{}x{} at {dpi} DPI",
+                rendered.viewport.width, rendered.viewport.height
+            );
+            return Ok(());
+        }
+        ("hit" | "hit-pixel", [p, x, y, options @ ..]) => {
+            let (p, x, y) = (page(p)?, number(x)?, number(y)?);
+            let hit = match (cmd, options) {
+                ("hit", []) => doc.hit_test(p, x, y)?,
+                ("hit-pixel", [dpi]) => {
+                    doc.hit_test_pixel(p, &doc.viewport(p, number(dpi)?)?, x, y)?
+                }
+                _ => return Err(usage()),
+            };
+            if let Some(hit) = hit {
+                let r = hit.bounds;
+                println!(
+                    "{:?} {} x={:.2} y={:.2} w={:.2} h={:.2} {:?}",
+                    hit.kind,
+                    hit.index,
+                    r.x,
+                    r.y,
+                    r.width,
+                    r.height,
+                    hit.text.as_deref().unwrap_or_default()
+                );
+            } else {
+                println!("No hit");
+            }
+            return Ok(());
+        }
+        ("select", [p, x, y, w, h]) => {
+            println!("{}", doc.select_text(page(p)?, rect(x, y, w, h)?)?);
+            return Ok(());
+        }
+        ("blocks", [p]) => {
+            for block in doc.text_blocks(page(p)?)? {
+                let r = block.bounds;
+                println!(
+                    "runs={:?} x={:.2} y={:.2} w={:.2} h={:.2} {:?}",
+                    block.runs, r.x, r.y, r.width, r.height, block.text
+                );
+            }
+            return Ok(());
+        }
+        ("paths", [p]) => {
+            for path in doc.vector_paths(page(p)?)? {
+                let r = path.bounds;
+                println!(
+                    "{} op={} x={:.2} y={:.2} w={:.2} h={:.2}",
+                    path.index, path.operation_index, r.x, r.y, r.width, r.height
+                );
+            }
             return Ok(());
         }
         ("form-text", [p, i]) => {

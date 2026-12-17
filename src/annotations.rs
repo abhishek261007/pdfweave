@@ -49,7 +49,7 @@ fn bounds(doc: &Document, d: &Dict) -> Result<Rect> {
     Ok(Rect::new(x0.min(x1), y0.min(y1), w, h))
 }
 
-fn color(doc: &Document, d: &Dict) -> Option<Color> {
+pub(crate) fn color(doc: &Document, d: &Dict) -> Option<Color> {
     let component = |v| {
         doc.resolve(v)
             .ok()?
@@ -89,7 +89,7 @@ fn target<'a>(doc: &'a Document, mut item: &'a Object) -> Result<(Option<ObjId>,
 }
 
 impl Document {
-    fn annotation_entries(&self, page: usize) -> Result<&[Object]> {
+    pub(crate) fn annotation_entries(&self, page: usize) -> Result<&[Object]> {
         match field(self, self.page_dict(page)?, "Annots")? {
             None => Ok(&[]),
             Some(Object::Array(items)) => Ok(items),

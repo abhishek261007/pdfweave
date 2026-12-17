@@ -1,0 +1,12 @@
+[package]
+name = "pdfweave-studio"
+version = "0.3.0"
+edition = "2024"
+description = "Desktop PDF editor for PDFWeave"
+license = "MIT"
+publish = false
+
+[dependencies]
+pdfweave = { path = ".." }
+eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+rfd = "0.15"

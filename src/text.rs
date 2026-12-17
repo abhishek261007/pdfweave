@@ -1,7 +1,11 @@
-use crate::{Document, Error, Object, Result, TextStyle, content::Operation, font::FontCodec};
+use crate::{Document, Error, Object, Result, TextStyle, content::Operation, font::FontCodec, viewport::Matrix};
 use std::collections::{BTreeMap, HashMap};
 
+mod geometry;
+mod reflow;
 mod search;
+pub use geometry::*;
+pub use reflow::*;
 pub use search::TextMatch;
 
 /// One nonempty text-showing instruction in the page's own content stream.
@@ -26,30 +30,7 @@ pub struct TextRun {
     pub operation_index: usize,
 }
 
-#[derive(Clone, Copy)]
-struct Matrix([f64; 6]);
-
 impl Matrix {
-    const IDENTITY: Self = Self([1., 0., 0., 1., 0., 0.]);
-
-    fn concat(self, rhs: Self) -> Self {
-        let [a, b, c, d, e, f] = self.0;
-        let [u, v, w, z, x, y] = rhs.0;
-        Self([
-            a * u + c * v,
-            b * u + d * v,
-            a * w + c * z,
-            b * w + d * z,
-            a * x + c * y + e,
-            b * x + d * y + f,
-        ])
-    }
-
-    fn point(self, x: f64, y: f64) -> (f64, f64) {
-        let [a, b, c, d, e, f] = self.0;
-        (a * x + c * y + e, b * x + d * y + f)
-    }
-
     fn translate(&mut self, x: f64, y: f64) {
         (self.0[4], self.0[5]) = self.point(x, y);
     }
@@ -161,17 +142,16 @@ impl Span {
     }
 }
 
-struct PageText {
-    ops: Vec<Operation>,
+// Edits own the instructions; the renderer can borrow them, including inline images.
+struct PageText<Ops = Vec<Operation>> {
+    ops: Ops,
     fonts: HashMap<Vec<u8>, FontCodec>,
     text: String,
     spans: Vec<Span>,
 }
 
-impl PageText {
-    fn read(doc: &Document, page: usize) -> Result<Self> {
-        let ops = doc.operations(page)?;
-        let resources = doc.page_resources(page)?;
+impl<Ops: AsRef<[Operation]>> PageText<Ops> {
+    fn from_ops(doc: &Document, resources: &crate::Dict, ops: Ops) -> Result<Self> {
         let mut fonts = HashMap::new();
         let mut spans: Vec<Span> = Vec::new();
         let mut text = String::new();
@@ -186,7 +166,7 @@ impl PageText {
         let mut tm = Matrix::IDENTITY;
         let mut line = tm;
         let mut newline = false;
-        for (index, op) in ops.iter().enumerate() {
+        for (index, op) in ops.as_ref().iter().enumerate() {
             let args = &op.operands;
             let num = |i: usize| {
                 args.get(i)
@@ -263,7 +243,7 @@ impl PageText {
                 let font = if name.is_empty() {
                     FontCodec::default()
                 } else {
-                    FontCodec::load(doc, &resources, name)?
+                    FontCodec::load(doc, resources, name)?
                 };
                 fonts.insert(name.to_vec(), font);
             }
@@ -345,6 +325,13 @@ impl PageText {
             text,
             spans,
         })
+    }
+}
+
+impl PageText {
+    fn read(doc: &Document, page: usize) -> Result<Self> {
+        let ops = doc.operations(page)?;
+        Self::from_ops(doc, &doc.page_resources(page)?, ops)
     }
 
     fn span(&self, index: usize) -> Result<&Span> {
