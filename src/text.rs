@@ -1,4 +1,7 @@
-use crate::{Document, Error, Object, Result, TextStyle, content::Operation, font::FontCodec, viewport::Matrix};
+use crate::{
+    Document, Error, Object, Result, TextStyle, content::Operation, font::FontCodec,
+    viewport::Matrix,
+};
 use std::collections::{BTreeMap, HashMap};
 
 mod geometry;

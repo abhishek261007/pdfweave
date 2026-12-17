@@ -1,4 +1,6 @@
-use crate::{Document, Error, Object, PageViewport, PlacementKind, Rect, Result, text::glyph_runs_for};
+use crate::{
+    Document, Error, Object, PageViewport, PlacementKind, Rect, Result, text::glyph_runs_for,
+};
 
 /// Type of a selectable page object, in its own native index space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,7 +60,12 @@ impl Document {
             if let Some(entry) = self.annotation_entries(page)?.get(annotation.index)
                 && let Some(dict) = self.resolve(entry)?.as_dict()
             {
-                if crate::forms::entry(self,dict,"F")?.and_then(Object::as_i64).unwrap_or(0) & (1 | 2 | 32) != 0 {
+                if crate::forms::entry(self, dict, "F")?
+                    .and_then(Object::as_i64)
+                    .unwrap_or(0)
+                    & (1 | 2 | 32)
+                    != 0
+                {
                     continue;
                 }
                 if let Some(points) = dict.get("QuadPoints")
@@ -91,8 +98,12 @@ impl Document {
                 best = Some((order, hit));
             }
         };
-        let ops=self.operations(page)?;
-        for (index, g) in glyph_runs_for(self,&self.page_resources(page)?,&ops)?.into_iter().enumerate().rev() {
+        let ops = self.operations(page)?;
+        for (index, g) in glyph_runs_for(self, &self.page_resources(page)?, &ops)?
+            .into_iter()
+            .enumerate()
+            .rev()
+        {
             if !matches!(g.run.render_mode, 3 | 7)
                 && inside(g.bounds, x, y)
                 && g.glyphs.iter().any(|glyph| inside_quad(glyph.quad, x, y))
@@ -109,8 +120,8 @@ impl Document {
                 break;
             }
         }
-        for item in self.placements_in(page,&ops)?.into_iter().rev() {
-            if !inside(item.bounds, x, y) || !item.contains(x,y) {
+        for item in self.placements_in(page, &ops)?.into_iter().rev() {
+            if !inside(item.bounds, x, y) || !item.contains(x, y) {
                 continue;
             }
             let kind = match item.kind {

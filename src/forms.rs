@@ -102,7 +102,11 @@ impl Document {
     }
 }
 
-pub(crate) fn entry<'a>(doc: &'a Document, dict: &'a Dict, key: &str) -> Result<Option<&'a Object>> {
+pub(crate) fn entry<'a>(
+    doc: &'a Document,
+    dict: &'a Dict,
+    key: &str,
+) -> Result<Option<&'a Object>> {
     Ok(dict
         .get(key)
         .map(|o| doc.resolve(o))
@@ -798,7 +802,11 @@ impl Document {
     }
 }
 
-pub(crate) fn coordinates<const N: usize>(doc: &Document, dict: &Dict, key: &str) -> Result<[f64; N]> {
+pub(crate) fn coordinates<const N: usize>(
+    doc: &Document,
+    dict: &Dict,
+    key: &str,
+) -> Result<[f64; N]> {
     let invalid = || Error::Invalid(format!("invalid appearance /{key}"));
     let values = entry(doc, dict, key)?
         .and_then(Object::as_array)

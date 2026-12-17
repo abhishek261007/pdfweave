@@ -268,7 +268,14 @@ impl Selection {
     }
 
     pub fn movable(&self) -> bool {
-        !matches!(self.item, Item::Widget { .. } | Item::Path { editable: false, .. })
+        !matches!(
+            self.item,
+            Item::Widget { .. }
+                | Item::Path {
+                    editable: false,
+                    ..
+                }
+        )
     }
 
     pub fn changed(&self) -> bool {

@@ -422,7 +422,10 @@ impl Pending {
         if fill || self.clip.is_some() {
             let area = Area::new(project(path, ts)?, op.ends_with('*'))?;
             if let Some(even_odd) = self.clip {
-                clip = Some(Area { even_odd, ..area.clone() });
+                clip = Some(Area {
+                    even_odd,
+                    ..area.clone()
+                });
             }
             if fill {
                 ink.push(area);
@@ -577,14 +580,21 @@ impl Document {
             Edit::Transform(matrix) => {
                 // The inserted cm acts locally: C * local = page_transform * C.
                 let ctm = Matrix(p.ctm);
-                let inverse = ctm.inverse().ok_or_else(|| Error::Invalid("singular path CTM".into()))?;
+                let inverse = ctm
+                    .inverse()
+                    .ok_or_else(|| Error::Invalid("singular path CTM".into()))?;
                 let matrix = Matrix(matrix);
                 let ts = transform(matrix)?;
                 let local = inverse.concat(matrix.concat(ctm));
                 transform(local)?;
                 transform(ctm.concat(local))?;
-                if p.ink.iter().any(|a| a.path.bounds().transform(ts).is_none()) {
-                    return Err(Error::Invalid("path transform overflows coordinates".into()));
+                if p.ink
+                    .iter()
+                    .any(|a| a.path.bounds().transform(ts).is_none())
+                {
+                    return Err(Error::Invalid(
+                        "path transform overflows coordinates".into(),
+                    ));
                 }
                 prefix.push(Operation::new("cm", local.0.map(Object::Real).into()));
             }

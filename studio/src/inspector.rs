@@ -190,7 +190,9 @@ fn item_controls(ui: &mut Ui, s: &mut Selection, action: &mut Option<Action>) {
             section(ui, "SOURCE");
             ui.label(format!("/{}", String::from_utf8_lossy(name)));
             if *uses > 1 {
-                ui.label(hint(format!("Replacement affects all {uses} uses on this page.")));
+                ui.label(hint(format!(
+                    "Replacement affects all {uses} uses on this page."
+                )));
             }
             if ui.button("Choose PNG or JPEG…").clicked() {
                 *action = Some(Action::ChooseImage);
@@ -234,8 +236,12 @@ fn item_controls(ui: &mut Ui, s: &mut Selection, action: &mut Option<Action>) {
         Item::Widget { field: None, .. } => {
             ui.label(hint("This widget has no editable field."));
         }
-        Item::Path { editable: false, .. } => {
-            ui.label(hint("Read-only path: clipping or interleaved instructions prevent isolated edits."));
+        Item::Path {
+            editable: false, ..
+        } => {
+            ui.label(hint(
+                "Read-only path: clipping or interleaved instructions prevent isolated edits.",
+            ));
         }
         Item::Path { recolor, rgb, .. } => {
             section(ui, "APPEARANCE");
