@@ -2,6 +2,7 @@
 //! the page viewport and the PDF graphics state's CTM, in that order.
 mod fonts;
 mod images;
+mod ink;
 mod paint;
 
 use crate::{

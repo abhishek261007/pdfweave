@@ -7,10 +7,13 @@ license = "MIT"
 
 [dependencies]
 flate2 = "1.1"
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
 png = "0.18"
 tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "simd"] }
 ttf-parser = "0.25"
+zune-jpeg = "0.5.17"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 
 [profile.release]
 lto = "thin"

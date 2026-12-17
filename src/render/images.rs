@@ -1,9 +1,14 @@
 //! Image XObjects and inline images share the same top-down sample decoder.
 
+use super::ink::Plates;
 use crate::{Color, Dict, Document, Error, Object, Result, Stream, syntax::Parser};
-use image::{ColorType, ImageDecoder, ImageError, Limits, codecs::jpeg::JpegDecoder};
-use std::{borrow::Cow, io::Cursor};
+use std::borrow::Cow;
 use tiny_skia::{ColorU8, Pixmap};
+use zune_jpeg::{
+    JpegDecoder,
+    errors::DecodeErrors,
+    zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions},
+};
 
 const MAX_PIXELS: usize = 16_000_000;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -37,7 +42,7 @@ fn numbers(doc: &Document, object: &Object, count: usize, key: &str) -> Result<[
 enum Space {
     Gray,
     Rgb,
-    Cmyk,
+    Process(Plates),
     Indexed(Vec<[u8; 3]>),
     Stencil,
 }
@@ -63,7 +68,10 @@ impl Space {
         match (name, args) {
             (b"DeviceGray" | b"G" | b"CalGray", _) => Ok(Self::Gray),
             (b"DeviceRGB" | b"RGB" | b"CalRGB", _) => Ok(Self::Rgb),
-            (b"DeviceCMYK" | b"CMYK", _) => Ok(Self::Cmyk),
+            (b"DeviceCMYK" | b"CMYK", _) => Ok(Self::Process(Plates::CMYK)),
+            (b"DeviceN" | b"Separation", [names, _, _, ..]) => {
+                Ok(Self::Process(Plates::read(doc, name, names)?))
+            }
             (b"ICCBased", [profile]) => {
                 // Use the declared alternate, or the PDF default for /N.
                 let profile = doc.resolve(profile)?.as_dict().ok_or_else(invalid)?;
@@ -78,7 +86,7 @@ impl Space {
                 match n {
                     Some(1) => Ok(Self::Gray),
                     Some(3) => Ok(Self::Rgb),
-                    Some(4) => Ok(Self::Cmyk),
+                    Some(4) => Ok(Self::Process(Plates::CMYK)),
                     _ => Err(Error::Unsupported("ICC image component count".into())),
                 }
             }
@@ -129,7 +137,7 @@ impl Space {
         match self {
             Self::Gray | Self::Indexed(_) | Self::Stencil => 1,
             Self::Rgb => 3,
-            Self::Cmyk => 4,
+            Self::Process(plates) => plates.channels,
         }
     }
 
@@ -137,9 +145,9 @@ impl Space {
         match self {
             Self::Gray => [c[0]; 3],
             Self::Rgb => [c[0], c[1], c[2]],
-            Self::Cmyk => {
-                let light = u16::from(255 - c[3]);
-                [c[0], c[1], c[2]].map(|v| ((u16::from(255 - v) * light + 127) / 255) as u8)
+            Self::Process(plates) => {
+                let rgb = plates.color(|i| f64::from(c[i]) / 255.);
+                [rgb.r, rgb.g, rgb.b].map(|v| (v * 255.).round() as u8)
             }
             Self::Indexed(table) => table[usize::from(c[0]).min(table.len() - 1)],
             Self::Stencil => unreachable!("stencils use the current fill"),
@@ -240,8 +248,8 @@ fn jpeg(
     transform: Option<i64>,
 ) -> Result<Vec<u8>> {
     let error = |e| match e {
-        ImageError::Limits(_) => Error::Limit("JPEG decoder"),
-        ImageError::Unsupported(_) => Error::Unsupported(format!("JPEG: {e}")),
+        DecodeErrors::LargeDimensions(_) => Error::Limit("JPEG decoder"),
+        DecodeErrors::Unsupported(_) => Error::Unsupported(format!("JPEG: {e}")),
         _ => Error::Invalid(format!("JPEG: {e}")),
     };
     // Express non-default PDF ColorTransform as an Adobe marker. An actual
@@ -256,27 +264,37 @@ fn jpeg(
         bytes.extend_from_slice(body);
         source = Cow::Owned(bytes);
     }
-    let mut decoder = JpegDecoder::new(Cursor::new(&*source)).map_err(error)?;
-    if decoder.dimensions() != (width as u32, height as u32) {
+    // Keep all four components until PDF /Decode and color-key masks have
+    // been applied. Eager JPEG-to-RGB conversion assumes inverted Adobe inks
+    // and turns ordinary non-inverted PDF CMYK images into black rectangles.
+    let output = match channels {
+        1 => ColorSpace::Luma,
+        3 => ColorSpace::RGB,
+        4 => ColorSpace::CMYK,
+        _ => return Err(Error::Unsupported("JPEG component count".into())),
+    };
+    let options = DecoderOptions::default()
+        .set_max_width(width)
+        .set_max_height(height)
+        .set_strict_mode(false)
+        .jpeg_set_out_colorspace(output);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(source.as_ref()), options);
+    decoder.decode_headers().map_err(error)?;
+    if decoder.dimensions() != Some((width, height)) {
         return Err(Error::Invalid(
             "JPEG and PDF image dimensions differ".into(),
         ));
     }
-    if !matches!(
-        (channels, decoder.color_type()),
-        (1, ColorType::L8) | (3 | 4, ColorType::Rgb8)
-    ) {
+    let size = width * height * channels;
+    if decoder.input_colorspace().map(|cs| cs.num_components()) != Some(channels)
+        || decoder.output_buffer_size() != Some(size)
+    {
         return Err(Error::Invalid(
             "JPEG and PDF image components differ".into(),
         ));
     }
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(width as u32);
-    limits.max_image_height = Some(height as u32);
-    limits.max_alloc = Some(MAX_BYTES as u64);
-    decoder.set_limits(limits).map_err(error)?;
-    let mut bytes = vec![0; decoder.total_bytes() as usize];
-    decoder.read_image(&mut bytes).map_err(error)?;
+    let mut bytes = vec![0; size];
+    decoder.decode_into(&mut bytes).map_err(error)?;
     Ok(bytes)
 }
 
@@ -306,7 +324,7 @@ impl<'a> Raster<'a> {
             return Err(Error::Limit("image dimensions"));
         }
         let stencil = matches!(entry(doc, dict, "ImageMask")?, Some(Object::Bool(true)));
-        let mut space = if stencil {
+        let space = if stencil {
             Space::Stencil
         } else {
             let object = entry(doc, dict, "ColorSpace")?
@@ -320,12 +338,19 @@ impl<'a> Raster<'a> {
             _ => return Err(Error::Unsupported("image sample depth".into())),
         };
         let channels = space.channels();
-        let mut stride = (width * channels * bits).div_ceil(8);
+        // Palettes may contain up to 32 plates. Direct samples, /Mask and
+        // /Matte use four slots; reject larger rasters before addressing them.
+        if channels > 4 {
+            return Err(Error::Unsupported(
+                "more than four direct image components".into(),
+            ));
+        }
+        let stride = (width * channels * bits).div_ceil(8);
         let expected = stride * height;
         if expected > MAX_BYTES {
             return Err(Error::Limit("decoded image"));
         }
-        let mut ranges = entry(doc, dict, "Decode")?
+        let ranges = entry(doc, dict, "Decode")?
             .map(|v| numbers(doc, v, 2 * channels, "Decode"))
             .transpose()?;
         let bytes = match filtered(doc, stream, expected)? {
@@ -334,29 +359,13 @@ impl<'a> Raster<'a> {
                 if bits != 8 {
                     return Err(Error::Unsupported("JPEG sample depth".into()));
                 }
-                // image already converts Adobe CMYK/YCCK to RGB, including the
-                // conventional inverted CMYK encoding. Don't invert RGB again.
-                if matches!(space, Space::Cmyk) {
-                    if let Some(r) = ranges
-                        && !matches!(
-                            r,
-                            [1., 0., 1., 0., 1., 0., 1., 0.] | [0., 1., 0., 1., 0., 1., 0., 1.]
-                        )
-                    {
-                        return Err(Error::Unsupported("custom CMYK JPEG /Decode".into()));
-                    }
-                    ranges = None;
-                    space = Space::Rgb;
-                    stride = width * 3;
-                }
                 Cow::Owned(jpeg(&data, width, height, channels, transform)?)
             }
         };
-        let size = stride * height;
         // Tolerate trailing line breaks without ever trimming actual samples.
-        if bytes.len() != size
+        if bytes.len() != expected
             && !matches!(&bytes, Cow::Borrowed(b)
-            if b.len() > size && b[size..].iter().all(u8::is_ascii_whitespace))
+            if b.len() > expected && b[expected..].iter().all(u8::is_ascii_whitespace))
         {
             return Err(Error::Invalid("wrong image sample count".into()));
         }
@@ -668,7 +677,7 @@ mod tests {
         assert_eq!(
             image.data(),
             [
-                127, 127, 127, 255, 0, 0, 0, 0, 255, 0, 0, 255, 0, 255, 255, 255
+                127, 127, 127, 255, 0, 0, 0, 0, 237, 28, 36, 255, 0, 174, 239, 255
             ]
         );
         Ok(())
@@ -717,6 +726,40 @@ mod tests {
     }
 
     #[test]
+    fn ycck_retains_inks_until_pdf_decode_and_mask() -> Result<()> {
+        // One Adobe YCCK pixel, cyan when inverted via the PDF Decode array.
+        let jpeg = Object::parse(b"<FFD8FFEE000E41646F626500640000000002
+            FFDB0043000101010101010101010101010101010101010101010101010101010101010101
+            0101010101010101010101010101010101010101010101010101010101010101
+            FFDB0043010101010101010101010101010101010101010101010101010101010101010101
+            0101010101010101010101010101010101010101010101010101010101010101
+            FFC00014080001000104011100021101031101041100FFC400150001010000000000000000000000000000090A
+            FFC40014100100000000000000000000000000000000FFC400150101010000000000000000000000000000090A
+            FFC40014110100000000000000000000000000000000FFDA000E040100021103110400003F0017C53AFE17F0FFD9>")?;
+        let d = dict(b"<</Width 1 /Height 1 /Filter /DCTDecode /ColorSpace /DeviceCMYK /Decode [1 0 1 0 1 0 1 0]>>");
+        let mut stream = Stream::new(d, jpeg.as_bytes().unwrap());
+        let doc = Document::new();
+        let res = Dict::new();
+        let preview = decode(&doc, &res, &stream, Color::BLACK)?;
+        let rgba = preview.data();
+        assert!(
+            rgba[0] <= 3 && rgba[1] > 165 && rgba[2] > 230 && rgba[3] == 255,
+            "{rgba:?}"
+        );
+        stream.dict.remove("Decode");
+        assert!(
+            decode(&doc, &res, &stream, Color::BLACK)?.data()[..3]
+                .iter()
+                .all(|&v| v <= 3)
+        );
+        stream
+            .dict
+            .insert("Mask", Object::parse(b"[0 3 250 255 250 255 250 255]")?);
+        assert_eq!(decode(&doc, &res, &stream, Color::BLACK)?.data(), [0; 4]);
+        Ok(())
+    }
+
+    #[test]
     fn rejects_oversize_truncated_and_cyclic_images() -> Result<()> {
         let doc = Document::new();
         let resources = dict(b"<</ColorSpace<</A/B/B/A>>>>");
@@ -725,6 +768,7 @@ mod tests {
             b"BI/W 1/H 1/BPC 8/CS/RGB ID ab EI",
             b"BI/W 1/H 1/BPC 8/CS/A ID x EI",
             b"BI/W 1/H 1/BPC 8/CS[/I/RGB 1 <00>] ID x EI",
+            b"BI/W 1/H 1/CS[/DeviceN [/Cyan /None /None /None /None] /DeviceCMYK null] ID hello EI",
             b"BI/W 1/H 1/IM true ID x",
         ] {
             assert!(inline(&doc, &resources, raw, Color::BLACK).is_err());

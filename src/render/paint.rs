@@ -1,4 +1,4 @@
-use super::{Matrix, Renderer, numbers, resource};
+use super::{Matrix, Renderer, ink::Plates, numbers, resource};
 use crate::{Color, Dict, Error, Object, Operation, Result};
 use std::sync::Arc;
 use tiny_skia::{
@@ -10,7 +10,7 @@ use tiny_skia::{
 enum Space {
     Gray,
     Rgb,
-    Cmyk,
+    Process(Plates),
     Other,
 }
 
@@ -160,13 +160,15 @@ fn rgb(space: Space, args: &[Object]) -> Option<Color> {
     match space {
         Space::Gray => Some(Color::rgb(n(0)?, n(0)?, n(0)?)),
         Space::Rgb => Some(Color::rgb(n(0)?, n(1)?, n(2)?)),
-        Space::Cmyk => {
-            let light = 1. - n(3)?;
-            Some(Color::rgb(
-                (1. - n(0)?) * light,
-                (1. - n(1)?) * light,
-                (1. - n(2)?) * light,
-            ))
+        Space::Process(plates) => {
+            if args.len() != plates.channels {
+                return None;
+            }
+            let mut values = [0.; 32];
+            for (i, v) in values.iter_mut().take(args.len()).enumerate() {
+                *v = n(i)?;
+            }
+            Some(plates.color(|i| values[i]))
         }
         Space::Other => None,
     }
@@ -176,7 +178,7 @@ fn device(name: &[u8]) -> Space {
     match name {
         b"DeviceGray" | b"CalGray" | b"G" => Space::Gray,
         b"DeviceRGB" | b"CalRGB" | b"RGB" => Space::Rgb,
-        b"DeviceCMYK" | b"CMYK" => Space::Cmyk,
+        b"DeviceCMYK" | b"CMYK" => Space::Process(Plates::CMYK),
         _ => Space::Other,
     }
 }
@@ -204,11 +206,15 @@ impl Renderer<'_> {
                     return match channels {
                         Some(1) => Space::Gray,
                         Some(3) => Space::Rgb,
-                        Some(4) => Space::Cmyk,
+                        Some(4) => Space::Process(Plates::CMYK),
                         _ => Space::Other,
                     };
                 }
                 if let Some(kind) = kind.as_name() {
+                    if matches!(kind, b"Separation" | b"DeviceN") {
+                        return Plates::read(self.doc, kind, profile)
+                            .map_or(Space::Other, Space::Process);
+                    }
                     return device(kind);
                 }
             }
@@ -245,10 +251,13 @@ impl Renderer<'_> {
                 *space = match key {
                     "g" | "G" => Space::Gray,
                     "rg" | "RG" => Space::Rgb,
-                    "k" | "K" => Space::Cmyk,
+                    "k" | "K" => Space::Process(Plates::CMYK),
                     "cs" | "CS" => {
-                        *color = Color::BLACK;
                         *space = self.space(res, name()?);
+                        *color = match *space {
+                            Space::Process(plates) => plates.initial(),
+                            _ => Color::BLACK,
+                        };
                         return Ok(true);
                     }
                     _ => *space,

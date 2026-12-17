@@ -80,6 +80,49 @@ fn drawing_state_clip_even_odd_and_restore_are_local() -> Result<()> {
 }
 
 #[test]
+fn process_plates_preserve_palette_stride_and_ignore_nonprinting_inks() -> Result<()> {
+    let mut doc = Document::new();
+    doc.add_page(40., 20.)?;
+    let tint = doc.add_object(Stream::new(
+        Object::parse(
+            b"<</FunctionType 4 /Domain [0 1 0 1 0 1 0 1 0 1] /Range [0 1 0 1 0 1 0 1]>>",
+        )?
+        .as_dict()
+        .unwrap()
+        .clone(),
+        b"{5 4 roll pop}".as_slice(),
+    ));
+    let base = vec![
+        Object::name("DeviceN"),
+        Object::parse(b"[/Cyan /None /None /None /None]")?,
+        Object::name("DeviceCMYK"),
+        tint.into(),
+    ];
+    let palette = vec![
+        Object::name("Indexed"),
+        base.into(),
+        1.into(),
+        Object::string([0, 255, 200, 31, 99, 255, 0, 23, 200, 255]),
+    ];
+    doc.set_resource(0, "ColorSpace", b"Palette", palette.into())?;
+    doc.set_resource(0, "ColorSpace", b"Ink", Object::parse(
+        b"[/Separation /Cyan /DeviceCMYK <</FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [1 0 0 0] /N 1>>]"
+    )?)?;
+    doc.set_page_content(
+        0,
+        b"q 20 0 0 20 0 0 cm BI /W 2 /H 1 /BPC 8 /CS /Palette ID \0\x01 EI Q
+        /Ink cs 1 scn 20 0 10 20 re f 1 0 0 0 k 30 0 10 20 re f",
+    )?;
+    let preview = doc.render_page(0, 72.)?;
+    assert!(preview.warnings.is_empty(), "{:?}", preview.warnings);
+    assert_eq!(pixel(&preview, 5, 10), [255; 4]);
+    for x in [15, 25, 35] {
+        assert_eq!(pixel(&preview, x, 10), [0, 174, 239, 255]);
+    }
+    Ok(())
+}
+
+#[test]
 fn png_and_inline_images_have_the_correct_top_row_and_paint_order() -> Result<()> {
     let mut doc = Document::new();
     doc.add_page(20., 20.)?;

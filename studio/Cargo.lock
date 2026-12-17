@@ -1337,8 +1337,6 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
- "zune-core",
- "zune-jpeg",
 ]
 
 [[package]]
@@ -2054,10 +2052,10 @@ name = "pdfweave"
 version = "0.3.0"
 dependencies = [
  "flate2",
- "image",
  "png",
  "tiny-skia",
  "ttf-parser",
+ "zune-jpeg",
 ]
 
 [[package]]
