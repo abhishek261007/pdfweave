@@ -133,6 +133,10 @@ fn a_shorter_edit_only_inserts_a_gap_when_requested() -> Result<()> {
     let saved = Document::from_bytes(&doc.to_bytes()?)?;
     assert_eq!(saved.extract_text(0)?, "one two");
     near(saved.find_text(0, "two")?[0].bounds.x, suffix.x);
+    doc.set_page_content(0, b"BT /F 10 Tf [(long) -300 () (word)] TJ ET")?;
+    assert_eq!(doc.replace_text(0, "word", "term")?, 1);
+    assert_eq!(doc.replace_text(0, "long", "x")?, 1);
+    assert_eq!(doc.extract_text(0)?, "x term");
     Ok(())
 }
 

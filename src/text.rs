@@ -360,11 +360,11 @@ impl<Ops: AsRef<[Operation]>> PageText<Ops> {
                         .as_f64()
                         .ok_or_else(|| Error::Invalid("invalid TJ item".into()))?;
                     advance -= value * p.unit();
-                    // A number bracketed by two empty strings is an edit
-                    // compensation (see rewrite). It moves the pen but must
-                    // neither add a space nor cancel a neighboring word gap.
-                    let compensation = i > 0
-                        && items[i - 1].as_bytes() == Some(b"")
+                    // Only ignore the marked move in [() 0 move ()]. Empty
+                    // strings alone may also flank a real typesetter's gap.
+                    let compensation = i >= 2
+                        && items[i - 2].as_bytes() == Some(b"")
+                        && items[i - 1].as_f64() == Some(0.)
                         && items.get(i + 1).and_then(Object::as_bytes) == Some(b"");
                     if !compensation {
                         shift += value;
@@ -597,7 +597,12 @@ fn rewrite(
                             // Empty strings are valid no-ops in TJ. Mark the
                             // compensation so a shorter edit inside a word
                             // doesn't turn it into two words after saving.
-                            out.extend([Object::String(Vec::new()), n, Object::String(Vec::new())]);
+                            out.extend([
+                                Object::String(Vec::new()),
+                                0.into(),
+                                n,
+                                Object::String(Vec::new()),
+                            ]);
                         } else {
                             out.push(n);
                         }
