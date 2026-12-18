@@ -42,6 +42,9 @@ pub enum Action {
     Undo,
     Redo,
     Apply,
+    ApplyHelvetica,
+    ApplyTrueType,
+    EditFullRun,
     Reset,
     Clear,
     Delete,
@@ -134,6 +137,9 @@ impl Studio {
             && !matches!(
                 action,
                 Action::Apply
+                    | Action::ApplyHelvetica
+                    | Action::ApplyTrueType
+                    | Action::EditFullRun
                     | Action::Reset
                     | Action::Save
                     | Action::Warnings
@@ -164,6 +170,21 @@ impl Studio {
             }
             Action::Undo | Action::Redo => file.history(matches!(action, Action::Redo)),
             Action::Apply => file.apply()?,
+            Action::EditFullRun => file.edit_full_run()?,
+            Action::ApplyHelvetica => file.apply_with_font(None)?,
+            Action::ApplyTrueType => {
+                if let Some(path) = FileDialog::new()
+                    .set_parent(frame)
+                    .set_title("Choose a TrueType font to embed for this text")
+                    .add_filter("TrueType font", &["ttf"])
+                    .pick_file()
+                {
+                    if std::fs::metadata(&path)?.len() > 32 << 20 {
+                        return Err(Error::Limit("font file exceeds 32 MiB"));
+                    }
+                    file.apply_with_font(Some(&std::fs::read(path)?))?;
+                }
+            }
             Action::Reset => file.reset()?,
             Action::Clear => file.selection = None,
             Action::Delete => file.commit(true)?,

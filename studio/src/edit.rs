@@ -83,6 +83,7 @@ impl Workspace {
                             value: hit.text,
                             quads: hit.quads,
                             replaceable: hit.replaceable,
+                            run_bytes: hit.run_bytes,
                         },
                     })
             }
@@ -97,12 +98,42 @@ impl Workspace {
         Ok(())
     }
 
+    // Carry a pending selection edit into the run inspector so the user
+    // can choose a different font without retyping or guessing which
+    // occurrence of a repeated word was selected.
+    pub fn edit_full_run(&mut self) -> Result<()> {
+        let Some(s) = &self.selection else {
+            return Ok(());
+        };
+        let Item::Fragment {
+            value,
+            replaceable: true,
+            run_bytes: Some(range),
+            ..
+        } = &s.item
+        else {
+            return Ok(());
+        };
+        let doc = self.editor.document();
+        let mut run = Selection::read(doc, self.page, HitKind::Text, s.index)?;
+        if let Item::Text { value: text, .. } = &mut run.item {
+            if text.get(range.clone()) != Some(s.original_text.as_str()) {
+                return Err(Error::Invalid("selected text has changed".into()));
+            }
+            text.replace_range(range.clone(), value);
+        }
+        run.check_font(doc, self.page);
+        self.tool = Tool::Objects;
+        self.selection = Some(run);
+        Ok(())
+    }
+
     pub fn paragraph(&mut self) -> Result<()> {
         let Some(s) = &self.selection else {
             return Ok(());
         };
         let Item::Text {
-            target: TextTarget::Run(_),
+            target: TextTarget::Run { .. },
             ..
         } = s.item
         else {
@@ -188,8 +219,39 @@ impl Workspace {
 
     pub fn apply(&mut self) -> Result<()> {
         if self.pending() {
+            if let Some((ch, _)) = self.selection.as_ref().and_then(Selection::missing_glyph) {
+                return Err(Error::Unsupported(format!(
+                    "The original PDF font can’t write {ch:?}. Choose a replacement font in the inspector before saving."
+                )));
+            }
             self.commit(false)?;
         }
+        Ok(())
+    }
+
+    pub fn apply_with_font(&mut self, ttf: Option<&[u8]>) -> Result<()> {
+        let Some(s) = &self.selection else {
+            return Ok(());
+        };
+        let Item::Text {
+            value,
+            mode: Mode::Original,
+            target: TextTarget::Run { .. },
+            ..
+        } = &s.item
+        else {
+            return Ok(());
+        };
+        self.selection = self.editor.edit("Replace text with another font", |doc| {
+            let font = match ttf {
+                Some(bytes) => doc.embed_ttf(bytes, value)?,
+                None => Font::Helvetica,
+            };
+            s.move_run(doc, self.page)?;
+            doc.replace_text_run_with_font(self.page, s.index, value, font)?;
+            Selection::read(doc, self.page, s.kind, s.index).map(Some)
+        })?;
+        self.edited();
         Ok(())
     }
 
@@ -236,8 +298,14 @@ pub enum Mode {
 }
 
 pub enum TextTarget {
-    Run(String),
-    Block { end: usize, size: f64 },
+    Run {
+        resource: Vec<u8>,
+        missing: Option<(char, bool)>,
+    },
+    Block {
+        end: usize,
+        size: f64,
+    },
     New,
 }
 
@@ -254,6 +322,7 @@ pub enum Item {
         value: String,
         quads: Vec<[f64; 8]>,
         replaceable: bool,
+        run_bytes: Option<std::ops::Range<usize>>,
     },
     Image {
         name: Vec<u8>,
@@ -321,7 +390,10 @@ impl Selection {
                     g.bounds,
                     Item::Text {
                         value: g.run.text,
-                        target: TextTarget::Run(String::from_utf8_lossy(&g.run.font).into_owned()),
+                        target: TextTarget::Run {
+                            resource: g.run.font,
+                            missing: None,
+                        },
                         mode: Mode::Original,
                         size: g.run.font_size.abs(),
                         font: Font::Helvetica,
@@ -453,6 +525,37 @@ impl Selection {
         )
     }
 
+    // Check only when typing, not on every GUI frame. A PDF font can have
+    // a large ToUnicode table and a name that isn't valid UTF-8.
+    pub fn check_font(&mut self, doc: &Document, page: usize) {
+        if let Item::Text {
+            target: TextTarget::Run { resource, missing },
+            value,
+            ..
+        } = &mut self.item
+        {
+            *missing = if *value == self.original_text || value.contains(['\r', '\n']) {
+                None
+            } else {
+                doc.missing_text_glyph(page, resource, value)
+                    .ok()
+                    .flatten()
+                    .map(|ch| (ch, Font::Helvetica.can_encode(doc, value)))
+            };
+        }
+    }
+
+    pub fn missing_glyph(&self) -> Option<(char, bool)> {
+        match &self.item {
+            Item::Text {
+                target: TextTarget::Run { missing, .. },
+                mode: Mode::Original,
+                ..
+            } => *missing,
+            _ => None,
+        }
+    }
+
     pub fn changed(&self) -> bool {
         if let Item::Text {
             target: TextTarget::New,
@@ -498,16 +601,34 @@ impl Selection {
         }
     }
 
+    fn move_run(&self, doc: &mut Document, page: usize) -> Result<()> {
+        if self.bounds != self.original {
+            doc.move_text_run(
+                page,
+                self.index,
+                self.bounds.x - self.original.x,
+                self.bounds.y - self.original.y,
+            )?;
+        }
+        Ok(())
+    }
+
     fn write(&self, doc: &mut Document, page: usize) -> Result<()> {
         let i = self.index;
         let (old, new) = (self.original, self.bounds);
-        let (dx, dy) = (new.x - old.x, new.y - old.y);
         match &self.item {
-            Item::Fragment { value, .. } => {
-                if !doc.replace_selected_text(page, old, value)? {
-                    return Err(Error::Invalid("no text selected".into()));
+            Item::Fragment {
+                value, run_bytes, ..
+            } => match doc.replace_selected_text(page, old, value) {
+                Ok(true) => {}
+                Ok(false) => return Err(Error::Invalid("no text selected".into())),
+                Err(Error::Unsupported(reason)) if run_bytes.is_some() => {
+                    return Err(Error::Unsupported(format!(
+                        "{reason}. Choose Edit full run… to keep your draft and change the font."
+                    )));
                 }
-            }
+                Err(e) => return Err(e),
+            },
             Item::Text {
                 value,
                 target,
@@ -524,7 +645,7 @@ impl Selection {
                         TextTarget::Block { end, .. } => {
                             doc.reflow_text(page, i..*end, value, new, options)?
                         }
-                        TextTarget::Run(_) => {
+                        TextTarget::Run { .. } => {
                             doc.reflow_text(page, i..i + 1, value, new, options)?
                         }
                     };
@@ -535,9 +656,7 @@ impl Selection {
                         "choose Wrap in box for multiple lines".into(),
                     ));
                 }
-                if old != new {
-                    doc.move_text_run(page, i, dx, dy)?;
-                }
+                self.move_run(doc, page)?;
                 match mode {
                     Mode::Original if *value != self.original_text => {
                         doc.replace_text_run(page, i, value)?
@@ -662,6 +781,115 @@ mod tests {
         doc.draw_text(0, "Old next line", 50., 325., 12.)?;
         doc.draw_text(0, "Other column", 240., 340., 12.)?;
         Workspace::new("proof.pdf".into(), Document::from_bytes(&doc.to_bytes()?)?)
+    }
+
+    #[test]
+    fn missing_letter_can_be_recovered_without_losing_the_draft_or_original_ink() -> Result<()> {
+        use pdfweave::{Dict, Object, Stream};
+
+        let mut doc = Document::new();
+        doc.add_page(400., 300.)?;
+        let map = b"6 beginbfchar <0001> <0041> <0002> <0062> <0003> <0068>
+                    <0004> <0069> <0005> <0073> <0006> <0065> endbfchar";
+        let mut font = Dict::new();
+        font.insert("Subtype", Object::name("Type0"));
+        font.insert("Encoding", Object::name("Identity-H"));
+        font.insert(
+            "ToUnicode",
+            doc.add_object(Stream::new(Dict::new(), map.to_vec())),
+        );
+        doc.set_resource(0, "Font", b"Small", font.into())?;
+        doc.set_page_content(
+            0,
+            b"0.2 0.4 0.6 rg BT /Small 11 Tf 40 200 Td <00010002> Tj <0006> Tj ET",
+        )?;
+        let original = doc.page_content(0)?;
+        let mut file = Workspace::new("draft.pdf".into(), doc)?;
+        file.pick((42., 202.))?;
+        let sel = file.selection.as_mut().unwrap();
+        let Item::Text { value, .. } = &mut sel.item else {
+            panic!()
+        };
+        *value = "Abhishek".into();
+        sel.check_font(file.editor.document(), 0);
+        assert_eq!(sel.missing_glyph(), Some(('k', true)));
+        assert!(file.apply().is_err());
+        assert!(file.apply_with_font(Some(b"invalid font")).is_err());
+        assert!(file.pending());
+        assert!(file.editor.undo_label().is_none());
+        assert_eq!(file.editor.document().page_content(0)?, original);
+        file.apply_with_font(None)?;
+        assert!(!file.pending());
+        let saved = Document::from_bytes(&file.editor.document().to_bytes()?)?;
+        let runs = saved.text_runs(0)?;
+        assert_eq!(runs[0].text, "Abhishek");
+        assert_eq!((runs[0].x, runs[0].y, runs[0].font_size), (40., 200., 11.));
+        assert_eq!(runs[1].font, b"Small");
+        assert!((runs[1].x - 62.).abs() < 1e-6);
+        let ops = saved.operations(0)?;
+        assert_eq!(ops.iter().filter(|o| o.operator == "rg").count(), 1);
+        assert_eq!(ops[0].operands[0].as_f64(), Some(0.2));
+        file.history(false);
+        assert!(!file.dirty());
+        assert_eq!(file.editor.document().page_content(0)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn selection_draft_opens_the_right_word_in_a_positioned_run_and_undo_restores_gaps()
+    -> Result<()> {
+        use pdfweave::{Dict, Object, Stream};
+
+        let mut doc = Document::new();
+        doc.add_page(300., 200.)?;
+        let mut font = Dict::new();
+        font.insert("Subtype", Object::name("Type0"));
+        font.insert("Encoding", Object::name("Identity-H"));
+        let map = b"3 beginbfchar <0001> <00E9> <0002> <0061> <0003> <0062> endbfchar";
+        font.insert(
+            "ToUnicode",
+            doc.add_object(Stream::new(Dict::new(), map.to_vec())),
+        );
+        doc.set_resource(0, "Font", b"F", font.into())?;
+        doc.set_page_content(
+            0,
+            b"BT /F 10 Tf 20 120 Td [<0001> -200 <00020003> -304 <00020003>] TJ ET",
+        )?;
+        let original = doc.page_content(0)?;
+        let last = doc.find_text(0, "ab")?[1].bounds;
+        let mut file = Workspace::new("words.pdf".into(), doc)?;
+        file.tool = Tool::SelectText;
+        file.select_box(last)?;
+        let Item::Fragment { value, .. } = &mut file.selection.as_mut().unwrap().item else {
+            panic!()
+        };
+        *value = "ak".into();
+        assert!(
+            file.apply()
+                .unwrap_err()
+                .to_string()
+                .contains("Edit full run")
+        );
+        file.edit_full_run()?;
+        let sel = file.selection.as_mut().unwrap();
+        assert_eq!(sel.missing_glyph(), Some(('k', true)));
+        let Item::Text { value, .. } = &mut sel.item else {
+            panic!()
+        };
+        assert_eq!(value, "é ab ak");
+        *value = "é ab a b".into();
+        sel.check_font(file.editor.document(), 0);
+        assert_eq!(sel.missing_glyph(), None);
+        assert_eq!(file.editor.document().page_content(0)?, original);
+        file.apply()?;
+        let edited = file.editor.document().glyph_runs(0)?;
+        assert_eq!(edited[0].run.text, "é ab a b");
+        assert_eq!(edited[0].run.font, b"F");
+        file.history(false);
+        assert_eq!(file.editor.document().page_content(0)?, original);
+        file.history(true);
+        assert_eq!(file.editor.document().glyph_runs(0)?, edited);
+        Ok(())
     }
 
     #[test]

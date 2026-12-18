@@ -127,10 +127,14 @@ pub(crate) fn glyph_runs_for(
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextSelection {
     pub text: String,
-    /// One markup-order quad per selected PDF character code, including spaces.
+    /// One markup-order quad per selected PDF character code. Encoded spaces
+    /// have quads, but spaces inferred from positioning have no code or quad.
     pub quads: Vec<[f64; 8]>,
     /// Enclosing run range. A box can omit glyphs or entire runs within it.
     pub runs: std::ops::Range<usize>,
+    /// UTF-8 byte range in the original [`TextRun::text`] if the selection
+    /// is one contiguous part of one run. Includes internal inferred spaces.
+    pub run_bytes: Option<std::ops::Range<usize>>,
     /// Whether the selection is contiguous, single-line and visible. The
     /// original font must also be able to encode the proposed replacement.
     pub replaceable: bool,
@@ -198,6 +202,13 @@ impl PageText {
             let (glyphs, _) = span.geometry(&self.ops, font, &mut remaining)?;
             let mut offset = 0;
             for glyph in glyphs {
+                let previous = offset;
+                if span.gap_at(offset) {
+                    offset += 1;
+                    if separator.is_empty() {
+                        separator = " ";
+                    }
+                }
                 let next = offset + glyph.text.len();
                 let q = glyph.quad;
                 let x = q[0].midpoint(q[6]);
@@ -211,7 +222,7 @@ impl PageText {
                     if let Some(last) = selected
                         .fragments
                         .last_mut()
-                        .filter(|f| f.run == index && f.end == offset)
+                        .filter(|f| f.run == index && f.end == previous)
                     {
                         last.end = next;
                     } else {
@@ -256,6 +267,7 @@ impl Document {
         };
         Ok(Some(TextSelection {
             runs: first.run..selected.fragments.last().unwrap().run + 1,
+            run_bytes: (selected.fragments.len() == 1).then_some(first.start..first.end),
             replaceable: layout.check_replacement(&selected).is_ok(),
             text: selected.text,
             quads: selected.quads,

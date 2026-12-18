@@ -414,6 +414,14 @@ impl FontCodec {
         text
     }
 
+    fn encoding(&self, rest: &str, ch: char) -> Option<(usize, Code)> {
+        self.sequence_lengths
+            .iter()
+            .copied()
+            .chain(std::iter::once(ch.len_utf8()))
+            .find_map(|n| self.inverse.get(rest.get(..n)?).map(|&code| (n, code)))
+    }
+
     pub fn encode(&self, text: &str) -> Result<Vec<u8>> {
         if text.len() > MAX_TEXT_BYTES {
             return Err(Error::Limit("font text length"));
@@ -421,13 +429,7 @@ impl FontCodec {
         let mut bytes = Vec::with_capacity(text.len());
         let mut rest = text;
         while let Some(ch) = rest.chars().next() {
-            let (len, code) = self
-                .sequence_lengths
-                .iter()
-                .copied()
-                .chain(std::iter::once(ch.len_utf8()))
-                .find_map(|n| self.inverse.get(rest.get(..n)?).map(|&code| (n, code)))
-                .ok_or_else(|| missing_glyph(ch))?;
+            let (len, code) = self.encoding(rest, ch).ok_or_else(|| missing_glyph(ch))?;
             code.append(&mut bytes);
             rest = &rest[len..];
         }
@@ -437,20 +439,51 @@ impl FontCodec {
         Ok(bytes)
     }
 
+    fn code_width(&self, code: Code) -> f64 {
+        self.widths
+            .values
+            .get(code.value as usize)
+            .copied()
+            .unwrap_or(self.widths.default)
+    }
+
     pub fn width(&self, bytes: &[u8]) -> f64 {
-        self.codes(bytes)
-            .map(|code| {
-                self.widths
-                    .values
-                    .get(code.value as usize)
-                    .copied()
-                    .unwrap_or(self.widths.default)
-            })
-            .sum()
+        self.codes(bytes).map(|code| self.code_width(code)).sum()
+    }
+
+    /// Advance of a writable space, in ems. A subset can have no space code
+    /// at all even when the document contains long stretches of prose.
+    pub(crate) fn space_width(&self) -> Option<f64> {
+        let width = self.code_width(*self.inverse.get(" ")?);
+        (width > 0.).then_some(width)
     }
 
     pub fn glyph_count(&self, bytes: &[u8]) -> usize {
         self.codes(bytes).count()
+    }
+}
+
+impl Document {
+    /// First character missing from a page font for a single-line edit.
+    /// Pass the resource name from [`crate::TextRun::font`]. This checks the
+    /// same ligatures as replacement and allows positioned spaces.
+    pub fn missing_text_glyph(&self, page: usize, font: &[u8], text: &str) -> Result<Option<char>> {
+        let codec = if font.is_empty() {
+            FontCodec::default()
+        } else {
+            FontCodec::load(self, &self.page_resources(page)?, font)?
+        };
+        let mut rest = text;
+        while let Some(ch) = rest.chars().next() {
+            if let Some((n, _)) = codec.encoding(rest, ch) {
+                rest = &rest[n..];
+            } else if ch == ' ' {
+                rest = &rest[1..];
+            } else {
+                return Ok(Some(ch));
+            }
+        }
+        Ok(None)
     }
 }
 

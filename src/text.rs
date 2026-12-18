@@ -1,5 +1,5 @@
 use crate::{
-    Document, Error, Object, Result, TextStyle, content::Operation, font::FontCodec,
+    Document, Error, Font, Object, Result, TextStyle, content::Operation, font::FontCodec,
     viewport::Matrix,
 };
 use std::collections::{BTreeMap, HashMap};
@@ -15,6 +15,7 @@ pub use search::TextMatch;
 /// Positions are in unrotated page coordinates, including text rise and the CTM.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextRun {
+    /// Decoded text, including inferred spaces at word-sized `TJ` gaps.
     pub text: String,
     /// Resource key without the leading slash, not the font's PostScript name.
     pub font: Vec<u8>,
@@ -105,8 +106,16 @@ fn parts(op: &Operation) -> Result<&[Object]> {
     }
 }
 
+// A typesetter can position the next word instead of encoding a space.
+// Record the UTF-8 offset in TextRun::text, never a fictitious glyph code.
+struct WordGap {
+    offset: usize,
+    shift: f64, // PDF TJ units (negative moves the pen forward)
+}
+
 struct Span {
     run: TextRun,
+    gaps: Vec<WordGap>,
     start: usize, // UTF-8 byte offset in the extracted page text
     params: Params,
     matrix: Matrix,
@@ -120,6 +129,65 @@ struct Span {
 impl Span {
     fn end(&self) -> usize {
         self.start + self.run.text.len()
+    }
+
+    fn gap_at(&self, offset: usize) -> bool {
+        self.gaps
+            .binary_search_by_key(&offset, |g| g.offset)
+            .is_ok()
+    }
+
+    // Keep the original codes and kerning of unchanged words. If the number
+    // of words changed, narrow the rewrite to the changed part of the line.
+    fn word_edits<'a>(&self, replacement: &'a str) -> Option<Vec<Edit<'a>>> {
+        if self.gaps.is_empty() {
+            return None;
+        }
+        let text = &self.run.text;
+        let mut gaps = self.gaps.as_slice();
+        let mut start = 0;
+        let mut end = text.len();
+        let mut rest = replacement;
+        while let Some((gap, tail)) = gaps.split_first()
+            && let Some(after) = rest.strip_prefix(&text[start..=gap.offset])
+            && !after.is_empty()
+        {
+            start = gap.offset + 1;
+            rest = after;
+            gaps = tail;
+        }
+        while let Some((gap, head)) = gaps.split_last()
+            && let Some(before) = rest.strip_suffix(&text[gap.offset..end])
+            && !before.is_empty()
+        {
+            end = gap.offset;
+            rest = before;
+            gaps = head;
+        }
+        if gaps.is_empty()
+            || rest.matches(' ').count() != gaps.len()
+            || text[start..end].matches(' ').count() != gaps.len()
+            || rest.split(' ').any(str::is_empty)
+        {
+            return Some(vec![Edit {
+                start,
+                end,
+                replacement: rest,
+            }]);
+        }
+        let mut edits = Vec::new();
+        let ends = gaps.iter().map(|g| g.offset).chain([end]);
+        for (end, replacement) in ends.zip(rest.split(' ')) {
+            if text[start..end] != *replacement {
+                edits.push(Edit {
+                    start,
+                    end,
+                    replacement,
+                });
+            }
+            start = end + 1;
+        }
+        Some(edits)
     }
 
     // Compare pen positions in text space, so rotated lines work just like
@@ -253,26 +321,54 @@ impl<Ops: AsRef<[Operation]>> PageText<Ops> {
             let font = &fonts[name];
             let matrix = ctm.concat(tm);
             let mut decoded = String::new();
+            let mut gaps = Vec::new();
+            // TJ numbers are thousandths of an em, independent of Tf, Tz
+            // and the page transform. Ignore small tracking/kerning changes.
+            let threshold = (500. * font.space_width().unwrap_or(0.3)).clamp(150., 250.);
+            let mut shift = 0.;
             let mut first = None;
             let mut last = 0.;
             let mut advance = 0.;
-            for part in parts(op)? {
+            let items = parts(op)?;
+            for (i, part) in items.iter().enumerate() {
                 if let Some(bytes) = part.as_bytes() {
                     if !bytes.is_empty() {
                         first.get_or_insert(advance);
                         let piece = font.decode(bytes);
+                        if -shift >= threshold
+                            && !decoded.is_empty()
+                            && !piece.is_empty()
+                            && !decoded.ends_with(char::is_whitespace)
+                            && !piece.starts_with(char::is_whitespace)
+                        {
+                            gaps.push(WordGap {
+                                offset: decoded.len(),
+                                shift,
+                            });
+                            decoded.push(' ');
+                        }
                         if text.len() + decoded.len() + piece.len() >= 64 << 20 {
                             return Err(Error::Limit("decoded page text"));
                         }
                         decoded.push_str(&piece);
                         advance += p.advance(font, bytes);
                         last = advance;
+                        shift = 0.;
                     }
                 } else {
                     let value = part
                         .as_f64()
                         .ok_or_else(|| Error::Invalid("invalid TJ item".into()))?;
                     advance -= value * p.unit();
+                    // A number bracketed by two empty strings is an edit
+                    // compensation (see rewrite). It moves the pen but must
+                    // neither add a space nor cancel a neighboring word gap.
+                    let compensation = i > 0
+                        && items[i - 1].as_bytes() == Some(b"")
+                        && items.get(i + 1).and_then(Object::as_bytes) == Some(b"");
+                    if !compensation {
+                        shift += value;
+                    }
                 }
             }
             tm.translate(advance, 0.);
@@ -313,6 +409,7 @@ impl<Ops: AsRef<[Operation]>> PageText<Ops> {
             };
             spans.push(Span {
                 run,
+                gaps,
                 start,
                 params: p,
                 matrix,
@@ -347,7 +444,7 @@ impl PageText {
         let span = self.span(index)?;
         let op_index = span.run.operation_index;
         let font = &self.fonts[&span.run.font];
-        let items = rewrite(parts(&self.ops[op_index])?, span.params, font, edits)?;
+        let items = rewrite(parts(&self.ops[op_index])?, span, font, edits)?;
         set_show(&mut self.ops, op_index, items, None);
         Ok(())
     }
@@ -357,6 +454,52 @@ struct Edit<'a> {
     start: usize,
     end: usize,
     replacement: &'a str,
+}
+
+impl Edit<'_> {
+    // Return the actual advance, including word positions in fonts that
+    // have no code for U+0020. Never put an unverified byte in a subset.
+    fn emit(&self, out: &mut Vec<Object>, span: &Span, font: &FontCodec) -> Result<f64> {
+        let mut advance = 0.;
+        let mut append = |out: &mut Vec<Object>, text: &str| -> Result<()> {
+            if !text.is_empty() {
+                let bytes = font.encode(text)?;
+                advance += span.params.advance(font, &bytes);
+                out.push(Object::String(bytes));
+            }
+            Ok(())
+        };
+        let start = span.gaps.partition_point(|g| g.offset < self.start);
+        let end = span.gaps.partition_point(|g| g.offset < self.end);
+        let gaps = &span.gaps[start..end];
+        if !self.replacement.contains(' ')
+            || (font.space_width().is_some()
+                && (gaps.is_empty()
+                    || span.run.text[self.start..self.end].matches(' ').count() != gaps.len()))
+        {
+            append(out, self.replacement)?;
+            return Ok(advance);
+        }
+
+        // Prefer a neighboring word gap for new spaces. Large jumps (e.g.
+        // from a heading to a page number) aren't typical space widths.
+        let typical = span
+            .gaps
+            .get(start)
+            .or_else(|| span.gaps.last())
+            .filter(|g| g.shift >= -600.)
+            .map_or(-300., |g| g.shift);
+        let mut shift = 0.;
+        for (i, word) in self.replacement.split(' ').enumerate() {
+            if i != 0 {
+                let n = gaps.get(i - 1).map_or(typical, |g| g.shift);
+                out.push(Object::Real(n));
+                shift += n;
+            }
+            append(out, word)?;
+        }
+        Ok(advance - shift * span.params.unit())
+    }
 }
 
 // Find an interior cut in the *original* glyph codes. Encoding the untouched
@@ -386,26 +529,38 @@ fn split_codes<'a>(
 // each match, then compensate for its changed advance before the next glyph.
 fn rewrite(
     parts: &[Object],
-    params: Params,
+    span: &Span,
     font: &FontCodec,
-    mut edits: &[Edit<'_>],
+    edits: &[Edit<'_>],
 ) -> Result<Vec<Object>> {
+    let params = span.params;
+    let whole = matches!(edits, [e] if e.start == 0 && e.end == span.run.text.len());
+    let words = if whole {
+        span.word_edits(edits[0].replacement)
+    } else {
+        None
+    };
+    let mut edits = words.as_deref().unwrap_or(edits);
     let mut out = Vec::new();
     let mut offset = 0;
     let mut removed = 0.;
+    let mut trailing = 0.;
     for part in parts {
-        if edits.is_empty() || part.as_bytes().is_some_and(<[u8]>::is_empty) {
+        if edits.is_empty() {
             out.push(part.clone());
             continue;
         }
-        let Some(mut bytes) = part.as_bytes() else {
-            if edits.first().is_some_and(|e| e.start < offset) {
+        let Some(mut bytes) = part.as_bytes().filter(|s| !s.is_empty()) else {
+            if edits[0].start < offset {
                 removed -= part.as_f64().unwrap_or_default() * params.unit();
             } else {
                 out.push(part.clone());
             }
             continue;
         };
+        if span.gap_at(offset) {
+            offset += 1;
+        }
         let text = font.decode(bytes);
         let start = offset;
         let end = start + text.len();
@@ -432,12 +587,21 @@ fn rewrite(
             if inside {
                 removed += params.advance(font, piece);
                 if cut == edit.end {
-                    let new = font.encode(edit.replacement)?;
-                    let delta = removed - params.advance(font, &new);
-                    if !new.is_empty() {
-                        out.push(Object::String(new));
+                    let delta = removed - edit.emit(&mut out, span, font)?;
+                    if whole {
+                        // Words in a whole-run edit flow together. Restore the
+                        // pen only after the last word, before the next show.
+                        trailing += delta;
+                    } else if let Some(n) = params.adjustment(delta)? {
+                        if cut < span.run.text.len() {
+                            // Empty strings are valid no-ops in TJ. Mark the
+                            // compensation so a shorter edit inside a word
+                            // doesn't turn it into two words after saving.
+                            out.extend([Object::String(Vec::new()), n, Object::String(Vec::new())]);
+                        } else {
+                            out.push(n);
+                        }
                     }
-                    out.extend(params.adjustment(delta)?);
                     removed = 0.;
                     edits = &edits[1..];
                 }
@@ -448,6 +612,7 @@ fn rewrite(
             bytes = tail;
         }
     }
+    out.extend(params.adjustment(trailing)?);
     Ok(out)
 }
 
@@ -508,8 +673,8 @@ fn restore_colors(before: &[Operation], out: &mut Vec<Operation>) {
 }
 
 impl Document {
-    /// Decode direct page text in content order. Line breaks and spaces between
-    /// positioned runs are inferred; `TJ` strings are joined without added text.
+    /// Decode direct page text in content order. Infer line breaks and spaces
+    /// between positioned runs and spaces at word-sized gaps within `TJ` arrays.
     /// Does not descend into Form XObjects or annotation appearances.
     pub fn extract_text(&self, page: usize) -> Result<String> {
         Ok(PageText::read(self, page)?.text)
@@ -601,6 +766,19 @@ impl Document {
         self.set_operations(page, &layout.ops)
     }
 
+    /// Change just the font for a replacement, for example when an embedded
+    /// subset lacks a glyph. Keep the original size, fill and stroke colors,
+    /// baseline, text transform and subsequent pen position.
+    pub fn replace_text_run_with_font(
+        &mut self,
+        page: usize,
+        index: usize,
+        text: &str,
+        font: Font,
+    ) -> Result<()> {
+        self.replace_styled(page, index, text, font, None, false)
+    }
+
     /// Rewrite one horizontal run in [`Self::text_runs`] with a new font, size
     /// and color. Only the new font needs to encode `text`. Its first glyph
     /// stays at the original origin; spacing, rise and rendering mode carry over.
@@ -613,7 +791,7 @@ impl Document {
         text: &str,
         style: TextStyle,
     ) -> Result<()> {
-        self.replace_styled(page, index, text, style, false)
+        self.replace_styled(page, index, text, style.font, Some(style), false)
     }
 
     /// Like [`Self::replace_text_run_styled`], but temporarily adjust horizontal
@@ -626,7 +804,7 @@ impl Document {
         text: &str,
         style: TextStyle,
     ) -> Result<()> {
-        self.replace_styled(page, index, text, style, true)
+        self.replace_styled(page, index, text, style.font, Some(style), true)
     }
 
     fn replace_styled(
@@ -634,17 +812,19 @@ impl Document {
         page: usize,
         index: usize,
         text: &str,
-        style: TextStyle,
+        font: Font,
+        style: Option<TextStyle>,
         fit: bool,
     ) -> Result<()> {
-        if text.contains(['\n', '\r']) || !style.size.is_finite() || style.size <= 0. {
+        if text.contains(['\n', '\r']) || style.is_some_and(|s| !s.size.is_finite() || s.size <= 0.)
+        {
             return Err(Error::Invalid(
                 "expected single-line text and a finite, positive font size".into(),
             ));
         }
-        let color = style.color.components()?;
-        let resource = style.font.resource();
-        let Some(bytes) = style.font.encode_lines(self, &resource, text)?.pop() else {
+        let color = style.map(|s| s.color.components()).transpose()?;
+        let resource = font.resource();
+        let Some(bytes) = font.encode_lines(self, &resource, text)?.pop() else {
             return self.replace_text_run(page, index, "");
         };
         self.transaction(|doc| {
@@ -657,7 +837,7 @@ impl Document {
             let name = doc.drawing_font(page, resource)?;
             let font = FontCodec::load(doc, &doc.page_resources(page)?, &name)?;
             let mut p = Params {
-                size: style.size,
+                size: style.map_or(span.params.size, |s| s.size),
                 scale: 1.,
                 ..span.params
             };
@@ -675,10 +855,12 @@ impl Document {
             }
             changed.push(Operation::new(
                 "Tf",
-                vec![Object::Name(name), style.size.into()],
+                vec![Object::Name(name), p.size.into()],
             ));
-            changed.push(Operation::new("rg", color.clone()));
-            changed.push(Operation::new("RG", color));
+            if let Some(color) = color {
+                changed.push(Operation::new("rg", color.clone()));
+                changed.push(Operation::new("RG", color));
+            }
 
             // TJ numbers now use the replacement's size and scale. Keep the
             // outer shifts and compensate for the changed glyph advance in
@@ -700,7 +882,9 @@ impl Document {
                     vec![(100. * span.params.scale).into()],
                 ));
             }
-            restore_colors(&layout.ops[..at], &mut changed);
+            if style.is_some() {
+                restore_colors(&layout.ops[..at], &mut changed);
+            }
             layout.ops.splice(at..=at, changed);
             doc.set_operations(page, &layout.ops)
         })

@@ -79,7 +79,24 @@ pub fn show(ctx: &egui::Context, file: &mut Workspace, action: &mut Option<Actio
                             ui.label(hint(format!("#{}", selected.index)));
                         }
                     });
-                    item_controls(ui, selected, action);
+                    if item_controls(ui, selected, action) {
+                        selected.check_font(file.editor.document(), file.page);
+                    }
+                    if let Some((ch, helvetica)) = selected.missing_glyph() {
+                        ui.add_space(6.);
+                        ui.label(RichText::new(format!("This PDF’s font can’t write {ch:?}.")).color(theme::AMBER));
+                        ui.label(hint("Apply this run with a different font. The size, position and color stay the same."));
+                        if helvetica && ui.add(theme::primary("Apply with Helvetica")).clicked() {
+                            *action = Some(Action::ApplyHelvetica);
+                        }
+                        if ui.button("Apply with a .ttf file…").clicked() {
+                            *action = Some(Action::ApplyTrueType);
+                        }
+                        if ui.button("Reset").clicked() {
+                            *action = Some(Action::Reset);
+                        }
+                        return;
+                    }
                     if selected.movable() {
                         geometry(ui, selected);
                     }
@@ -181,13 +198,15 @@ fn page_details(ui: &mut Ui, file: &Workspace) {
         });
 }
 
-fn item_controls(ui: &mut Ui, s: &mut Selection, action: &mut Option<Action>) {
+fn item_controls(ui: &mut Ui, s: &mut Selection, action: &mut Option<Action>) -> bool {
     let pending = s.changed();
+    let mut check_font = false;
     match &mut s.item {
         Item::Fragment {
             value,
             quads,
             replaceable,
+            run_bytes,
         } => {
             section(ui, "SELECTED GLYPHS");
             ui.label(hint(format!("{} glyphs", quads.len())));
@@ -196,6 +215,16 @@ fn item_controls(ui: &mut Ui, s: &mut Selection, action: &mut Option<Action>) {
                 ui.label(hint(
                     "Edits keep the original font. Longer text may overlap the next word.",
                 ));
+                if run_bytes.is_some()
+                    && ui
+                        .button("Edit full run…")
+                        .on_hover_text(
+                            "Keep your draft and choose a different font for the whole run",
+                        )
+                        .clicked()
+                {
+                    *action = Some(Action::EditFullRun);
+                }
             } else {
                 ui.label(value.as_str());
                 ui.label(hint("For replacement, select one continuous line of visible text. To rewrap a paragraph, use Objects."));
@@ -218,10 +247,14 @@ fn item_controls(ui: &mut Ui, s: &mut Selection, action: &mut Option<Action>) {
             rgb,
         } => {
             section(ui, "TEXT");
-            text_area(ui, value);
+            let changed = text_area(ui, value);
             match target {
-                TextTarget::Run(resource) => {
-                    ui.label(hint(format!("Original: /{resource}")));
+                TextTarget::Run { resource, .. } => {
+                    check_font = changed;
+                    ui.label(hint(format!(
+                        "Original: /{}",
+                        String::from_utf8_lossy(resource)
+                    )));
                     if ui
                         .add_enabled(!pending, Button::new("Edit paragraph…"))
                         .clicked()
@@ -364,6 +397,7 @@ fn item_controls(ui: &mut Ui, s: &mut Selection, action: &mut Option<Action>) {
             });
         }
     }
+    check_font
 }
 
 fn field_controls(ui: &mut Ui, field: &FormField, value: &mut String) {
@@ -402,7 +436,7 @@ fn field_controls(ui: &mut Ui, field: &FormField, value: &mut String) {
     }
 }
 
-fn text_area(ui: &mut Ui, text: &mut String) {
+fn text_area(ui: &mut Ui, text: &mut String) -> bool {
     egui::ScrollArea::vertical()
         .max_height(150.)
         .show(ui, |ui| {
@@ -410,8 +444,10 @@ fn text_area(ui: &mut Ui, text: &mut String) {
                 TextEdit::multiline(text)
                     .desired_width(f32::INFINITY)
                     .desired_rows(3),
-            );
-        });
+            )
+            .changed()
+        })
+        .inner
 }
 
 fn geometry(ui: &mut Ui, s: &mut Selection) {

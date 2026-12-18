@@ -67,6 +67,14 @@ On Linux or macOS use `/` in paths and omit `.exe`. Studio is a separate package
 
 Text boxes wrap and may shrink to fit, down to 6 units or the requested size if smaller. Neighboring content stays in place. For a paragraph that already has markup, review the separate annotations after reflow: they stay at their old coordinates.
 
+### Word spacing and missing letters
+
+Some PDFs move the text cursor between words instead of storing space characters. Studio shows those gaps as spaces in **Objects**, **Select text** and **Edit paragraph…**. For example, `[(is) -333 (the) -334 (Nyquist)] TJ` reads as `is the Nyquist`. Leave **Keep original font** selected to retain the original spacing and letter positioning around an edit. You can type a new word space even when the font has no space character.
+
+If a PDF embeds only part of a font, a new letter may be missing. In **Objects**, the inspector identifies the first missing character. Choose **Apply with Helvetica** when offered, or **Apply with a .ttf file…** to embed a TrueType font that contains the text. Both change the **whole run** and preserve its size, baseline and color. The new font can change the width. Canceling the file picker or choosing an unusable font leaves the draft available.
+
+Started with **Select text**? For a selection within one run, **Edit full run…** carries the draft into **Objects** at the selected occurrence. Review the whole run before applying. **Undo** restores the previous text and font together.
+
 ### Navigation and shortcuts
 
 Click the page number to jump directly to a page. Click the zoom percentage for actual size. Use **Fit page** to show the whole crop.
@@ -221,6 +229,8 @@ fn revise(doc: &mut Document, drag_in_pixels: Rect) -> Result<()> {
 
 Use `hit_test_pixel(page, &preview.viewport, x, y)` for a single click. `Hit::index` is the run index for text, the placement occurrence for images and forms, or the relevant annotation/path index. For a drag, `text_selection(page, rect)` returns `None` or a `TextSelection` with the selected text, glyph quads, enclosing run range and `replaceable` flag. Draw the quads for an exact overlay. A rectangle uses glyph centers, keeping multi-character ligatures together. Refresh indices and geometry after an edit.
 
+`TextRun::text` and `TextSelection::text` include inferred word spaces. `GlyphRun::glyphs` and selection quads correspond to actual PDF character codes. For one contiguous fragment within one run, `TextSelection::run_bytes` gives the UTF-8 byte range in that run's text. Use this range rather than counting glyphs. Phrase searches can cross an inferred space when the match begins and ends on actual glyphs.
+
 The interpreter uses `tiny-skia` for CPU rasterization. `RenderedPage::rgba` is opaque, in top-down row order, with four bytes per pixel. Rendering defaults to visible annotations and widgets; `render_page_with_options` can hide them. Inspect `RenderedPage::warnings` for omissions and substitutions. A render is limited to 24 million pixels and 16,384 pixels per axis. Reduce the DPI for large pages.
 
 ### Choosing an edit
@@ -229,6 +239,7 @@ The interpreter uses `tiny-skia` for CPU rasterization. `RenderedPage::rgba` is 
 | --- | --- | --- |
 | Find a phrase | `find_text` / `search_text` | Literal, case-sensitive matches. Results include run ranges, occurrence indices and page-space quadrilaterals. |
 | Keep the original font | `replace_text` / `replace_text_occurrence` | Preserves later pen positions. Long replacements can overlap nearby content. |
+| Handle a missing character | `missing_text_glyph` / `replace_text_run_with_font` | Check `doc.missing_text_glyph(page, &run.font, text)?` before editing. Use `font.can_encode(doc, text)` to check a candidate, then switch the run's font while retaining its size and colors. |
 | Change font, size or color | `replace_text_run_styled` | Rewrites one entire run, restoring the previous text state afterwards. |
 | Keep the old width | `replace_text_run_fitted` | Adjusts horizontal scaling for one run. |
 | Edit part of a line | `replace_selected_text` / `highlight_selection` | Targets the glyphs in a page-space rectangle, including parts of `TJ` arrays. |
@@ -264,7 +275,8 @@ To build the Windows x64 and source ZIPs from a clean Git checkout, use PowerShe
 | --- | --- |
 | Clicking a word selects an image or a highlight | Try **Select text** to reach the direct page text under an annotation. Check `pdfweave text input.pdf 1`. A scanned page may have no text layer. |
 | A selection only offers Copy and Highlight | Draw a narrower box around a single continuous line. For several lines, choose **Objects → Edit paragraph…**. |
-| The font can't encode a replacement | A PDF may embed just a few glyphs. Use **Change style** on the entire run or supply a suitable `.ttf` to `restyle`, `fit-run` or `reflow`. |
+| The font can't encode a replacement | Use the [font choices in the inspector](#word-spacing-and-missing-letters) or supply a suitable `.ttf` to `restyle`, `fit-run` or `reflow`. |
+| An earlier edit joined the words | Use **Undo** or reopen the original and redo the edit. A saved line that has lost both its spaces and its positioning information needs the word boundaries restored manually. |
 | New text overlaps the next word | Following glyphs keep their positions. Select a whole run and use **Fit original width**, or reflow the paragraph. |
 | The text won't fit the box | Increase **W** or **H**, reduce the size or shorten the text. The CLI `reflow` command requires the specified size to fit. |
 | Page navigation or PNG export is disabled | Apply or reset the inspector edit, then wait for the current preview to finish. |
@@ -274,7 +286,7 @@ To build the Windows x64 and source ZIPs from a clean Git checkout, use PowerShe
 ## Scope
 
 - Encrypted PDFs are currently rejected.
-- Direct-page search follows content order, with inferred spaces and line breaks. Search geometry uses horizontal advances and estimated em heights. Scanned images require separate OCR.
+- Direct-page search follows content order. Word gaps are estimated from positioning and font metrics; unusual letter spacing can be ambiguous. A positioned gap represents one word boundary, regardless of its width. Search geometry uses horizontal advances and estimated em heights. Scanned images require separate OCR.
 - Existing subset fonts can lack glyphs. Supply a different font to `fit-run` or `restyle`. TrueType embedding maps supplied characters individually; no complex-script shaping or bidirectional layout is applied.
 - Text block boundaries are inferred. Reflow targets a chosen range and box, with a supplied style. It does not shift neighboring objects or paginate automatically. Page import copies page resources, not catalog-level forms, outlines or structure trees.
 - Previews approximate device and ICC colors and may substitute local fonts. Recognized process inks in DeviceN and Separation spaces are supported, including indexed palettes. Custom spot-color transforms, shadings, patterns, graphics-state soft masks and some transparency groups are not fully rendered. Selection uses glyph advance boxes, transformed placement footprints and path geometry; transparent pixels and arbitrary clipping can affect visibility. Forms are selected as one placement.

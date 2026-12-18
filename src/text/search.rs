@@ -28,8 +28,14 @@ impl PageText {
             let end = start + needle.len();
             let first = self.spans.partition_point(|s| s.end() <= start);
             let past = self.spans.partition_point(|s| s.start < end);
-            // A synthesized separator between runs has no editable glyph.
-            if first >= past || self.spans[first].start > start || self.spans[past - 1].end() < end
+            // Synthesized separators between runs or inside TJ have no
+            // glyphs of their own. Matches may cross them but need glyphs
+            // at both ends.
+            if first >= past
+                || self.spans[first].start > start
+                || self.spans[past - 1].end() < end
+                || self.spans[first].gap_at(start - self.spans[first].start)
+                || self.spans[past - 1].gap_at(end - 1 - self.spans[past - 1].start)
             {
                 return None;
             }
@@ -87,6 +93,9 @@ impl PageText {
                 let bytes = part
                     .as_bytes()
                     .ok_or_else(|| Error::Invalid("bad text array".into()))?;
+                if !bytes.is_empty() && span.gap_at(offset - span.start) {
+                    offset += 1;
+                }
                 for (code, text) in font.glyphs(bytes) {
                     let next = offset + text.len();
                     let end_x = x + params.advance(font, code);

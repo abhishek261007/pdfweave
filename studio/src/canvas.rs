@@ -396,6 +396,7 @@ mod tests {
             value,
             quads,
             replaceable,
+            ..
         } = &mut file.selection.as_mut().unwrap().item
         else {
             panic!("expected a text fragment")

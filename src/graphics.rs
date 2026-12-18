@@ -390,6 +390,11 @@ fn annotation(subtype: &str, bounds: [f64; 4]) -> Dict {
 }
 
 impl Font {
+    /// Whether this drawing font can encode the supplied text in `doc`.
+    pub fn can_encode(self, doc: &Document, text: &str) -> bool {
+        self.encode_lines(doc, &self.resource(), text).is_ok()
+    }
+
     pub(crate) fn resource(self) -> Object {
         let base = match self {
             Font::Helvetica => "Helvetica",
