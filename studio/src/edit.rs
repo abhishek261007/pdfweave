@@ -346,6 +346,7 @@ pub enum Item {
     Annotation {
         subtype: String,
         contents: String,
+        destination: Option<usize>,
     },
     Widget {
         field: Option<FormField>,
@@ -454,6 +455,11 @@ impl Selection {
                     Item::Widget { field, value }
                 } else {
                     Item::Annotation {
+                        destination: if a.subtype == "Link" {
+                            doc.page_link_target(page, index).ok().flatten()
+                        } else {
+                            None
+                        },
                         subtype: a.subtype,
                         contents: a.contents.unwrap_or_default(),
                     }

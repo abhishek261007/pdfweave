@@ -364,8 +364,22 @@ fn item_controls(ui: &mut Ui, s: &mut Selection, action: &mut Option<Action>) ->
                     .hint_text("Replace with"),
             );
         }
-        Item::Annotation { subtype, contents } => {
+        Item::Annotation {
+            subtype,
+            contents,
+            destination,
+        } => {
             ui.label(hint(format!("Type: {subtype}")));
+            if let Some(page) = *destination
+                && ui
+                    .add_enabled(
+                        !pending,
+                        theme::primary(&format!("Go to page {}", page + 1)),
+                    )
+                    .clicked()
+            {
+                *action = Some(Action::Page(page));
+            }
             section(ui, "COMMENT");
             if matches!(subtype.as_str(), "FreeText" | "Popup") {
                 ui.label(contents.as_str());

@@ -85,6 +85,16 @@ Press **Ctrl+F** or click **Find…**. Enter a case-sensitive phrase and press *
 
 After other edits or undo/redo, press **Search** again to refresh the results. Use a more specific phrase if a search exceeds 100,000 matches.
 
+### Make a study pack from a textbook
+
+1. Press **Ctrl+F**, type a topic such as `Nyquist` and press **Enter**.
+2. Click **Results** to browse short excerpts. Click a result to center the exact occurrence.
+3. Choose **Study pack…** and save a new PDF. Each matching page appears once, in source order, with editable highlights. The linked index lists original page numbers, the first matching excerpt and the number of hits. Bookmarks also jump to each source page.
+
+In Studio, choose **Objects**, click an index row and use **Go to page**. Press **Ctrl+Home** to return to the first index page. The exported PDF retains the source page content and rotation. The index uses Latin fonts and spells out unsupported symbols as Unicode code points. Scanned pages need a text layer to be searchable.
+
+The SDK equivalent is `doc.study_pack("Nyquist")?.save("notes.pdf")?`. If you already have current `search_text` results, `study_pack_from_matches` accepts an ordered subset without repeating the search.
+
 ### Organize pages
 
 Click **Deselect** to see **Manage page** in the inspector. Rotate the current page left or right, move it one position earlier or later, duplicate it, or insert a blank page after it. Select **Add text** to start writing on a blank page. **Delete page** is disabled for the last remaining page.
@@ -103,6 +113,7 @@ Click the page number to jump directly to a page. Click the zoom percentage for 
 | Apply inspector changes | `Ctrl+Enter` |
 | Undo / Redo | `Ctrl+Z` / `Ctrl+Y` or `Ctrl+Shift+Z` |
 | Previous / next page | `Page Up` / `Page Down` |
+| First / last page | `Ctrl+Home` / `Ctrl+End` |
 | Zoom in / out / fit page | `Ctrl++` / `Ctrl+-` / `Ctrl+0` |
 | Deselect / delete a supported object | `Esc` / `Delete` |
 
@@ -160,6 +171,7 @@ Each example below starts from its input file. Replace the filenames, numbers an
 ```powershell
 # Find a word across all pages, or inspect runs on page 1
 & $pw find input.pdf "Draft"
+& $pw study-pack input.pdf topic.pdf "Nyquist"
 & $pw runs input.pdf 1
 & $pw replace-all input.pdf output.pdf "Draft" "Final"
 & $pw replace-one input.pdf output.pdf 1 0 "Draft" "Final"

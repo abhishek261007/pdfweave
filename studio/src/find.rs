@@ -41,6 +41,21 @@ mod tests {
     }
 
     #[test]
+    fn result_jump_and_export_leave_the_working_document_clean() -> Result<()> {
+        let (mut file, mut find) = sample()?;
+        find.perform(&Context::default(), &mut file, Jump(2))?;
+        assert_eq!(file.page, 1);
+        let pack = find.pack(&file)?;
+        assert_eq!(pack.page_count()?, 3);
+        assert_eq!(pack.page_link_target(0, 1)?, Some(2));
+        assert_eq!(pack.annotations(1)?.len(), 2);
+        assert!(!file.dirty());
+        file.edit_page(crate::pages::PageEdit::RotateRight)?;
+        assert!(find.pack(&file).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn navigate_replace_and_highlight_keep_occurrences_and_history_in_sync() -> Result<()> {
         let (mut file, mut find) = sample()?;
         let ctx = Context::default();
@@ -95,6 +110,7 @@ pub enum FindAction {
     Search,
     Previous,
     Next,
+    Jump(usize),
     Replace,
     ReplaceAll,
     HighlightPage,
@@ -104,6 +120,7 @@ pub enum FindAction {
 pub struct Find {
     pub open: bool,
     focus: bool,
+    list: bool,
     query: String,
     replacement: String,
     revision: u64,
@@ -210,6 +227,15 @@ impl Find {
         self.hits.get(self.current).filter(|_| self.scan.is_none())
     }
 
+    pub fn pack(&self, file: &Workspace) -> Result<pdfweave::Document> {
+        if self.active().is_none() || self.revision != file.revision || file.pending() {
+            return Err(Error::Invalid("refresh the search before exporting".into()));
+        }
+        file.editor
+            .document()
+            .study_pack_from_matches(&self.query, &self.hits)
+    }
+
     pub fn take_center(&mut self, page: usize) -> Option<Rect> {
         if !std::mem::take(&mut self.center) {
             return None;
@@ -243,6 +269,14 @@ impl Find {
                 self.clear();
             }
             Search => self.start(ctx, file)?,
+            Jump(index)
+                if self.scan.is_none()
+                    && index < self.hits.len()
+                    && self.revision == file.revision =>
+            {
+                self.current = index;
+                self.reveal(file);
+            }
             Next | Previous if self.scan.is_none() => {
                 let n = self.hits.len();
                 if n == 0 {
@@ -388,6 +422,9 @@ impl Find {
                             hit.page + 1
                         ));
                     }
+                    if ready && ui.selectable_label(self.list, "Results").clicked() {
+                        self.list = !self.list;
+                    }
                     if ui.button("Close").clicked() {
                         *action = Some(Action::Find(Close));
                     }
@@ -414,10 +451,51 @@ impl Find {
                             *action = Some(Action::Find(op));
                         }
                     }
+                    if ui
+                        .add_enabled(ready, Button::new("Study pack…"))
+                        .on_hover_text(
+                            "Save matching pages with a linked index and editable highlights",
+                        )
+                        .clicked()
+                    {
+                        *action = Some(Action::StudyPack);
+                    }
                     if !self.message.is_empty() {
                         ui.label(theme::hint(&self.message));
                     }
                 });
+                if self.list && self.active().is_some() {
+                    egui::ScrollArea::vertical()
+                        .id_salt("matches")
+                        .max_height(138.)
+                        .show_rows(ui, 28., self.hits.len(), |ui, range| {
+                            for i in range {
+                                let hit = &self.hits[i];
+                                let text = format!(
+                                    "Page {}   ·   {}     {}",
+                                    hit.page + 1,
+                                    hit.occurrence + 1,
+                                    hit.excerpt
+                                );
+                                let rich = if i == self.current {
+                                    egui::RichText::new(text).strong().color(theme::TEAL)
+                                } else {
+                                    egui::RichText::new(text)
+                                };
+                                if ui
+                                    .add_sized(
+                                        [ui.available_width(), 28.],
+                                        egui::Label::new(rich)
+                                            .truncate()
+                                            .sense(egui::Sense::click()),
+                                    )
+                                    .clicked()
+                                {
+                                    *action = Some(Action::Find(Jump(i)));
+                                }
+                            }
+                        });
+                }
             });
         });
     }

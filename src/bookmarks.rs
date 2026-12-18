@@ -49,21 +49,27 @@ impl Document {
         let Some(first) = root.get("First") else {
             return Ok(Vec::new());
         };
-        let mut pages = HashMap::new();
-        for index in 0..self.page_count()? {
-            pages.insert(self.page_id(index)?, index);
-        }
-        let mut reader = OutlineReader {
-            doc: self,
-            pages,
-            names: None,
-            seen: HashSet::new(),
-            remaining: MAX_ITEMS,
-        };
+        let mut reader = OutlineReader::new(self)?;
         if let Some(id) = catalog.get("Outlines").and_then(Object::as_ref_id) {
             reader.seen.insert(id);
         }
         reader.level(Some(first), 0)
+    }
+
+    /// Resolve a local page link by its annotation index. External links and
+    /// actions other than GoTo are never followed.
+    pub fn page_link_target(&self, page: usize, index: usize) -> Result<Option<usize>> {
+        let entry = self
+            .annotation_entries(page)?
+            .get(index)
+            .ok_or_else(|| Error::Invalid("annotation index out of range".into()))?;
+        let Some(link) = self.resolve(entry)?.as_dict() else {
+            return Ok(None);
+        };
+        if !field(self, link, "Subtype")?.is_some_and(|s| s.is_name("Link")) {
+            return Ok(None);
+        }
+        OutlineReader::new(self)?.page(link)
     }
 
     /// Replace the entire outline, or remove it with `&[]`. Targets are written
@@ -211,6 +217,20 @@ struct OutlineReader<'a> {
 }
 
 impl<'a> OutlineReader<'a> {
+    fn new(doc: &'a Document) -> Result<Self> {
+        let mut pages = HashMap::new();
+        for index in 0..doc.page_count()? {
+            pages.insert(doc.page_id(index)?, index);
+        }
+        Ok(Self {
+            doc,
+            pages,
+            names: None,
+            seen: HashSet::new(),
+            remaining: MAX_ITEMS,
+        })
+    }
+
     fn level(&mut self, mut next: Option<&'a Object>, depth: usize) -> Result<Vec<Bookmark>> {
         let mut items = Vec::new();
         while let Some(raw) = next {

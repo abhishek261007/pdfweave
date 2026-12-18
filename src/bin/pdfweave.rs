@@ -33,6 +33,7 @@ Text:
   replace-form PAGE OCCURRENCE FIND NEW
 Pages and objects:
   rotate PAGE DEGREES       crop PAGE X Y W H         extract PAGES
+  study-pack PHRASE         create a new PDF (no --incremental)
   move-page FROM TO         remove-page PAGE          duplicate-page PAGE
   merge OTHER...            stamp PAGE SOURCE X Y W H OPACITY [background]
   position PAGE OCCURRENCE X Y W H                    delete-object PAGE OCCURRENCE
@@ -156,6 +157,7 @@ fn apply(doc: &mut Document, cmd: &str, args: &[String], incremental: bool) -> R
         ("delete-object", [p, i]) => doc.delete_placement(page(p)?, number(i)?)?,
         ("rotate", [p, degrees]) => doc.rotate_page(page(p)?, number(degrees)?)?,
         ("crop", [p, x, y, w, h]) => doc.set_crop_box(page(p)?, rect(x, y, w, h)?)?,
+        ("study-pack", [needle]) if !incremental => *doc = doc.study_pack(needle)?,
         ("extract", [indices]) if !incremental => {
             let pages = indices.split(',').map(page).collect::<Result<Vec<_>>>()?;
             *doc = doc.extract_pages(&pages)?;

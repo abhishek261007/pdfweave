@@ -42,6 +42,7 @@ mod placements;
 mod reader;
 mod render;
 mod stamps;
+mod study;
 mod syntax;
 mod text;
 mod viewport;

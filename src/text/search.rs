@@ -9,6 +9,8 @@ use std::ops::Range;
 pub struct TextMatch {
     pub page: usize,
     pub occurrence: usize,
+    /// Short, single-line context for a result list, in reading order.
+    pub excerpt: String,
     pub runs: Range<usize>,
     pub bounds: Rect,
     /// One quadrilateral per covered run, in PDF text markup order
@@ -20,6 +22,51 @@ pub(super) struct MatchRange {
     pub(super) start: usize,
     pub(super) end: usize,
     pub(super) runs: Range<usize>,
+}
+
+// Bound both scans even on a page with no line breaks and thousands of
+// occurrences. Prefer whole words on either side of the matched phrase.
+fn excerpt(text: &str, hit: &MatchRange) -> String {
+    let prefix = &text[..hit.start];
+    let mut left = prefix
+        .char_indices()
+        .rev()
+        .take(22)
+        .take_while(|&(_, c)| !matches!(c, '\n' | '\r'))
+        .last()
+        .map_or(hit.start, |(i, _)| i);
+    let clipped = left > 0 && !prefix[..left].ends_with(['\n', '\r']);
+    if clipped && !prefix[..left].ends_with(char::is_whitespace) {
+        left += prefix[left..]
+            .find(char::is_whitespace)
+            .unwrap_or(hit.start - left);
+    }
+    let mut result = String::with_capacity(72);
+    if clipped {
+        result.push('…');
+    }
+    let tail = &text[left..];
+    let end = tail
+        .char_indices()
+        .take(64)
+        .enumerate()
+        .find(|(i, (_, c))| *i == 63 || matches!(c, '\n' | '\r'));
+    if let Some((_, (at, next))) = end {
+        let mut piece = &tail[..at];
+        if !next.is_whitespace()
+            && let Some(space) = piece.rfind(char::is_whitespace)
+            && left + space >= hit.end
+        {
+            piece = &piece[..space];
+        }
+        result.push_str(piece.trim());
+        if !matches!(next, '\n' | '\r') {
+            result.push('…');
+        }
+    } else {
+        result.push_str(tail.trim());
+    }
+    result
 }
 
 impl PageText {
@@ -57,6 +104,7 @@ impl PageText {
             matches.push(TextMatch {
                 page,
                 occurrence,
+                excerpt: excerpt(&self.text, &m),
                 runs: m.runs.clone(),
                 bounds: Rect::new(0., 0., 0., 0.),
                 quads: Vec::new(),

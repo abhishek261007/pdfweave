@@ -44,6 +44,7 @@ pub enum Action {
     PageEdit(crate::pages::PageEdit),
     AppendPdf,
     SavePage,
+    StudyPack,
     Find(FindAction),
     Undo,
     Redo,
@@ -177,6 +178,12 @@ impl Studio {
                 file.selection = None;
             }
             Action::PageEdit(op) => file.edit_page(op)?,
+            Action::StudyPack => {
+                if let Some(path) = destination(frame, file, "Save study pack", "-study", "pdf")? {
+                    self.find.pack(file)?.save(&path)?;
+                    self.status = format!("Saved study pack to {}", path.display());
+                }
+            }
             Action::AppendPdf => {
                 if let Some(path) = FileDialog::new()
                     .set_parent(frame)
@@ -518,6 +525,12 @@ impl Studio {
             }
             if typing || file.pending() {
                 return None;
+            }
+            if i.consume_key(cmd, Key::Home) {
+                return Some(Action::Page(0));
+            }
+            if i.consume_key(cmd, Key::End) {
+                return Some(Action::Page(file.pages - 1));
             }
             if i.consume_key(cmd | Modifiers::SHIFT, Key::Z) || i.consume_key(cmd, Key::Y) {
                 return Some(Action::Redo);
