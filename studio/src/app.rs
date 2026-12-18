@@ -1,6 +1,7 @@
 use crate::{
     canvas::Canvas,
     edit::{Item, Tool, Workspace},
+    find::{Find, FindAction},
     inspector,
     theme::{self, hint},
 };
@@ -15,6 +16,7 @@ use std::path::PathBuf;
 pub struct Studio {
     file: Option<Workspace>,
     canvas: Canvas,
+    find: Find,
     logo: egui::TextureHandle,
     dialog: Option<Dialog>,
     closing: bool,
@@ -39,6 +41,10 @@ pub enum Action {
     Export,
     Warnings,
     Page(usize),
+    PageEdit(crate::pages::PageEdit),
+    AppendPdf,
+    SavePage,
+    Find(FindAction),
     Undo,
     Redo,
     Apply,
@@ -60,6 +66,7 @@ impl Studio {
         let mut app = Self {
             file: None,
             canvas: Canvas::default(),
+            find: Find::default(),
             logo: ctx.load_texture("Studio", icon, egui::TextureOptions::LINEAR),
             dialog: None,
             closing: false,
@@ -92,6 +99,7 @@ impl Studio {
                     Ok(file) => {
                         self.file = Some(file);
                         self.canvas = Canvas::default();
+                        self.find = Find::default();
                         self.status.clear();
                     }
                     Err(e) => {
@@ -168,6 +176,31 @@ impl Studio {
                 file.page = page;
                 file.selection = None;
             }
+            Action::PageEdit(op) => file.edit_page(op)?,
+            Action::AppendPdf => {
+                if let Some(path) = FileDialog::new()
+                    .set_parent(frame)
+                    .set_title("Append PDF")
+                    .add_filter("PDF document", &["pdf"])
+                    .pick_file()
+                {
+                    file.append_pdf(&Document::load(path)?)?;
+                    self.status = format!("Appended {} pages", file.pages - file.page);
+                }
+            }
+            Action::SavePage => {
+                let suffix = format!("-page-{}", file.page + 1);
+                if let Some(path) =
+                    destination(frame, file, "Save current page as PDF", &suffix, "pdf")?
+                {
+                    file.editor
+                        .document()
+                        .extract_pages(&[file.page])?
+                        .save(&path)?;
+                    self.status = format!("Exported {}", path.display());
+                }
+            }
+            Action::Find(op) => self.find.perform(ctx, file, op)?,
             Action::Undo | Action::Redo => file.history(matches!(action, Action::Redo)),
             Action::Apply => file.apply()?,
             Action::EditFullRun => file.edit_full_run()?,
@@ -361,6 +394,13 @@ impl Studio {
                     {
                         *action = Some(Action::Page(file.page + 1));
                     }
+                    if ui
+                        .add_enabled(ready, Button::new("Find…"))
+                        .on_hover_text("Find and replace   Ctrl+F")
+                        .clicked()
+                    {
+                        *action = Some(Action::Find(FindAction::Open));
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .selectable_label(self.canvas.zoom.is_none(), "Fit page")
@@ -448,6 +488,22 @@ impl Studio {
                 return Some(Action::Save);
             }
             let file = self.file.as_ref()?;
+            if !file.pending() {
+                if i.consume_key(cmd, Key::F) || i.consume_key(cmd, Key::H) {
+                    return Some(Action::Find(FindAction::Open));
+                }
+                if self.find.open {
+                    if i.consume_key(Modifiers::NONE, Key::Escape) {
+                        return Some(Action::Find(FindAction::Close));
+                    }
+                    if i.consume_key(Modifiers::SHIFT, Key::F3) {
+                        return Some(Action::Find(FindAction::Previous));
+                    }
+                    if i.consume_key(Modifiers::NONE, Key::F3) {
+                        return Some(Action::Find(FindAction::Next));
+                    }
+                }
+            }
             if i.consume_key(cmd, Key::Enter) {
                 return Some(Action::Apply);
             }
@@ -559,7 +615,8 @@ impl eframe::App for Studio {
         {
             self.request_leave(ctx, Leave::Open(path));
         }
-        if let Some(file) = &self.file {
+        if let Some(file) = &mut self.file {
+            self.find.collect(file);
             self.canvas.prepare(ctx, file);
             let title = format!(
                 "{}{} — PDFWeave Studio",
@@ -578,6 +635,9 @@ impl eframe::App for Studio {
         };
         self.toolbar(ctx, &mut action);
         self.controls(ctx, &mut action);
+        if let Some(file) = &self.file {
+            self.find.show(ctx, file, &mut action);
+        }
         self.footer(ctx, &mut action);
         if let Some(file) = &mut self.file {
             inspector::show(ctx, file, &mut action);
@@ -586,7 +646,7 @@ impl eframe::App for Studio {
             .frame(Frame::new().fill(theme::CANVAS))
             .show(ctx, |ui| {
                 if let Some(file) = &mut self.file {
-                    if let Err(e) = self.canvas.show(ui, file) {
+                    if let Err(e) = self.canvas.show(ui, file, &mut self.find) {
                         self.dialog = Some(Dialog::Error(e.to_string()));
                     }
                 } else {

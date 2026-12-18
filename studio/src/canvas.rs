@@ -1,5 +1,6 @@
 use crate::{
     edit::{Item, Tool, Workspace},
+    find::Find,
     theme,
 };
 use eframe::egui::{
@@ -144,7 +145,7 @@ impl Canvas {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, file: &mut Workspace) -> Result<()> {
+    pub fn show(&mut self, ui: &mut Ui, file: &mut Workspace, find: &mut Find) -> Result<()> {
         let Some(preview) = &self.preview else {
             ui.vertical_centered(|ui| {
                 ui.add_space(ui.available_height() * 0.4);
@@ -169,7 +170,14 @@ impl Canvas {
             .id_salt("document")
             .auto_shrink([false; 2])
             .drag_to_scroll(false);
-        if let Some(old) = self.last_sheet {
+        if let Some(bounds) = find.take_center(file.page) {
+            let map = Mapping {
+                sheet: Rect::from_center_size(Pos2::ZERO + content * 0.5, sheet_size),
+                view: preview.page.viewport,
+            };
+            let offset = map.outline(bounds).center().to_vec2() - area.size() * 0.5;
+            scroll = scroll.scroll_offset(offset.max(Vec2::ZERO));
+        } else if let Some(old) = self.last_sheet {
             if (old.size() - sheet_size).length_sq() > 0.01 {
                 // Keep the point under the cursor fixed for pinch/Ctrl+wheel zoom.
                 let anchor = ui
@@ -207,6 +215,26 @@ impl Canvas {
                     sheet,
                     view: preview.page.viewport,
                 };
+                for hit in find.on_page(file.page) {
+                    let active = find
+                        .active()
+                        .is_some_and(|m| m.page == hit.page && m.occurrence == hit.occurrence);
+                    let color = if active {
+                        Color32::from_rgba_unmultiplied(255, 140, 0, 125)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 220, 0, 85)
+                    };
+                    for q in &hit.quads {
+                        let points = [0, 2, 6, 4].map(|i| map.screen_point(q[i], q[i + 1]));
+                        if painter.clip_rect().intersects(Rect::from_points(&points)) {
+                            painter.add(egui::Shape::convex_polygon(
+                                points.to_vec(),
+                                color,
+                                egui::Stroke::NONE,
+                            ));
+                        }
+                    }
+                }
                 interact(ui, file, &map, &mut self.drag)
             })
             .inner

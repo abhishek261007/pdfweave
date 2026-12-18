@@ -211,6 +211,10 @@ impl Workspace {
             self.editor.undo()
         };
         if changed {
+            if let Ok(pages) = self.editor.document().page_count() {
+                self.pages = pages;
+                self.page = self.page.min(pages.saturating_sub(1));
+            }
             self.selection = None;
             self.revision += 1;
             self.since_save = self.since_save.map(|n| if redo { n + 1 } else { n - 1 });
@@ -283,7 +287,7 @@ impl Workspace {
         Ok(())
     }
 
-    fn edited(&mut self) {
+    pub(crate) fn edited(&mut self) {
         self.since_save = self.since_save.filter(|&n| n >= 0).map(|n| n + 1);
         self.revision += 1;
     }

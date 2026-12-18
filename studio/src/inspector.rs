@@ -52,7 +52,7 @@ pub fn show(ctx: &egui::Context, file: &mut Workspace, action: &mut Option<Actio
             });
             ui.separator();
             let Some(selected) = &mut file.selection else {
-                egui::ScrollArea::vertical().show(ui, |ui| page_details(ui, file));
+                egui::ScrollArea::vertical().show(ui, |ui| page_details(ui, file, action));
                 return;
             };
             let id = (
@@ -143,7 +143,7 @@ pub fn show(ctx: &egui::Context, file: &mut Workspace, action: &mut Option<Actio
         });
 }
 
-fn page_details(ui: &mut Ui, file: &Workspace) {
+fn page_details(ui: &mut Ui, file: &Workspace, action: &mut Option<Action>) {
     let doc = file.editor.document();
     section(ui, "CURRENT PAGE");
     ui.label(
@@ -158,6 +158,7 @@ fn page_details(ui: &mut Ui, file: &Workspace) {
         )));
     }
     ui.label(hint(format!("PDF {}", doc.version())));
+    crate::pages::controls(ui, file, action);
     ui.add_space(10.);
     ui.separator();
     match file.tool {

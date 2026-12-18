@@ -4,7 +4,9 @@
 mod app;
 mod canvas;
 mod edit;
+mod find;
 mod inspector;
+mod pages;
 mod theme;
 
 use eframe::egui;

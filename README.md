@@ -75,6 +75,22 @@ If a PDF embeds only part of a font, a new letter may be missing. In **Objects**
 
 Started with **Select text**? For a selection within one run, **Edit full run…** carries the draft into **Objects** at the selected occurrence. Review the whole run before applying. **Undo** restores the previous text and font together.
 
+### Find, replace and highlight
+
+Press **Ctrl+F** or click **Find…**. Enter a case-sensitive phrase and press **Enter**. Studio scans direct page text in the background and starts at the first match on or after the current page, wrapping to the start if needed. **Previous** and **Next** center the active match in orange. Other matches on that page appear in yellow. Closing the bar cancels a scan and clears these temporary marks.
+
+- **Replace** changes the active occurrence and advances to the next match. Leave the replacement empty to delete the matched text.
+- **Replace all** edits every matching page in one undo step. If a font cannot encode the new text, the entire change rolls back. To use a different font for a particular run, edit it with **Objects**.
+- **Highlight on page** creates saved, editable highlight annotations for all matches on the visible page. Undo removes them together.
+
+After other edits or undo/redo, press **Search** again to refresh the results. Use a more specific phrase if a search exceeds 100,000 matches.
+
+### Organize pages
+
+Click **Deselect** to see **Manage page** in the inspector. Rotate the current page left or right, move it one position earlier or later, duplicate it, or insert a blank page after it. Select **Add text** to start writing on a blank page. **Delete page** is disabled for the last remaining page.
+
+**Append PDF…** adds all pages of another file at the end and jumps to the first imported page. **Save page as…** exports just the current page as a separate editable PDF. It leaves the working document open and does not mark pending document changes as saved. Import and page export copy page resources, not document-level bookmarks or form catalogs.
+
 ### Navigation and shortcuts
 
 Click the page number to jump directly to a page. Click the zoom percentage for actual size. Use **Fit page** to show the whole crop.
@@ -82,6 +98,8 @@ Click the page number to jump directly to a page. Click the zoom percentage for 
 | Action | Shortcut |
 | --- | --- |
 | Open / Save As | `Ctrl+O` / `Ctrl+S` |
+| Find and replace / close search | `Ctrl+F` or `Ctrl+H` / `Esc` |
+| Next / previous match | `F3` / `Shift+F3` |
 | Apply inspector changes | `Ctrl+Enter` |
 | Undo / Redo | `Ctrl+Z` / `Ctrl+Y` or `Ctrl+Shift+Z` |
 | Previous / next page | `Page Up` / `Page Down` |
